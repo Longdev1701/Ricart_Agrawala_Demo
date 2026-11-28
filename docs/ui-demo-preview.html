@@ -1,0 +1,2492 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Distributed Cinema — Giao diện Demo 6 Laptop (Ricart–Agrawala + FD/Lease + Storage Gateway)</title>
+  <style>
+    :root {
+      --bg: #060a14;
+      --bg-glow-1: rgba(56, 189, 248, 0.08);
+      --bg-glow-2: rgba(99, 102, 241, 0.11);
+      --surface: rgba(15, 23, 42, 0.88);
+      --surface-solid: #0f172a;
+      --surface-2: #1e293b;
+      --border: rgba(71, 85, 105, 0.55);
+      --border-hi: rgba(129, 140, 248, 0.45);
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --released: #64748b;
+      --wanted: #f59e0b;
+      --held: #22c55e;
+      --sold: #ef4444;
+      --req: #38bdf8;
+      --rep: #c084fc;
+      --accent: #6366f1;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      height: 100vh;
+      width: 100vw;
+      overflow: hidden;
+      font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+      background:
+        radial-gradient(900px 420px at 12% -5%, var(--bg-glow-1), transparent 60%),
+        radial-gradient(850px 460px at 88% 0%, var(--bg-glow-2), transparent 60%),
+        var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.32;
+    }
+
+    body { display: flex; flex-direction: column; }
+    .mono { font-family: "Cascadia Code", "Consolas", monospace; }
+
+    /* Custom sleek dark scrollbar for internal log panes only */
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-track { background: rgba(15, 23, 42, 0.4); }
+    ::-webkit-scrollbar-thumb { background: rgba(100, 116, 139, 0.5); border-radius: 99px; }
+    ::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.75); }
+
+    /* ================= TOP MASTER BAR (44px) ================= */
+    .preview-bar {
+      height: 44px;
+      flex-shrink: 0;
+      background: linear-gradient(90deg, rgba(15, 23, 42, 0.96), rgba(30, 27, 75, 0.95) 50%, rgba(15, 23, 42, 0.96));
+      border-bottom: 1px solid rgba(99, 102, 241, 0.4);
+      box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
+      padding: 0 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      white-space: nowrap;
+      overflow-x: auto;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 800;
+      font-size: 13px;
+      letter-spacing: 0.4px;
+    }
+    .brand-logo {
+      width: 24px; height: 24px; border-radius: 7px;
+      background: linear-gradient(135deg, #38bdf8, #6366f1);
+      display: inline-flex; align-items: center; justify-content: center;
+      font-size: 13px; box-shadow: 0 0 12px rgba(99, 102, 241, 0.5);
+    }
+
+    .view-tabs, .sim-controls { display: flex; align-items: center; gap: 5px; }
+
+    .btn, .select {
+      border: 1px solid var(--border);
+      background: rgba(30, 41, 59, 0.9);
+      color: var(--text);
+      padding: 4px 9px;
+      border-radius: 7px;
+      cursor: pointer;
+      font-size: 11px;
+      font-weight: 600;
+      transition: all 0.14s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+    }
+    .select { padding: 3.5px 6px; max-width: 235px; }
+    .btn:hover:not(:disabled) { border-color: #94a3b8; background: #293548; transform: translateY(-0.5px); }
+    .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn.active { background: linear-gradient(135deg, #4f46e5, #6366f1); border-color: #a5b4fc; color: #fff; box-shadow: 0 0 12px rgba(99, 102, 241, 0.35); }
+    .btn.primary { background: linear-gradient(135deg, #2563eb, #3b82f6); border-color: #93c5fd; color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: linear-gradient(135deg, #1d4ed8, #2563eb); }
+    .btn.mode-fd { background: rgba(34, 197, 94, 0.18); border-color: #22c55e; color: #86efac; }
+    .btn.mode-strict { background: rgba(245, 158, 11, 0.18); border-color: #f59e0b; color: #fde68a; }
+    .btn.danger { background: rgba(239, 68, 68, 0.16); border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; }
+    .btn.warn { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.5); color: #fde68a; }
+    .btn.success { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.5); color: #86efac; }
+    .btn.fault-on { box-shadow: 0 0 12px rgba(239, 68, 68, 0.6); background: #991b1b; color: #fff; border-color: #f87171; }
+    .btn.warn-on { box-shadow: 0 0 12px rgba(245, 158, 11, 0.55); background: #92400e; color: #fff; border-color: #fbbf24; }
+    .btn.chip-filter { padding: 1.5px 7px; font-size: 10px; border-radius: 99px; }
+
+    /* ================= MAIN CONTAINER (EXACT 100vh) ================= */
+    .container {
+      flex: 1;
+      min-height: 0;
+      width: 100%;
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .view-panel { display: none; flex: 1; min-height: 0; flex-direction: column; gap: 7px; }
+    .view-panel.active { display: flex; }
+
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 7px 10px;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04), 0 6px 18px rgba(0, 0, 0, 0.25);
+    }
+
+    .card-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 5px;
+      padding-bottom: 4px;
+      border-bottom: 1px solid rgba(51, 65, 85, 0.65);
+      flex-shrink: 0;
+    }
+
+    .card-title {
+      font-size: 11px;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.45px;
+      color: #e2e8f0;
+      display: flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 1.5px 7px;
+      border-radius: 999px;
+      font-size: 10px;
+      font-weight: 700;
+      border: 1px solid transparent;
+      white-space: nowrap;
+    }
+    .pill-released { background: rgba(100, 116, 139, 0.18); color: #cbd5e1; border-color: rgba(100, 116, 139, 0.45); }
+    .pill-wanted { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border-color: rgba(245, 158, 11, 0.48); }
+    .pill-held { background: rgba(34, 197, 94, 0.18); color: #86efac; border-color: rgba(34, 197, 94, 0.5); }
+    .pill-sold, .pill-offline { background: rgba(239, 68, 68, 0.18); color: #fca5a5; border-color: rgba(239, 68, 68, 0.48); }
+    .pill-req { background: rgba(56, 189, 248, 0.14); color: #7dd3fc; border-color: rgba(56, 189, 248, 0.42); }
+    .pill-rep { background: rgba(192, 132, 252, 0.15); color: #e9d5ff; border-color: rgba(192, 132, 252, 0.42); }
+    .pill-epoch { background: rgba(99, 102, 241, 0.22); color: #c7d2fe; border-color: rgba(129, 140, 248, 0.5); }
+
+    .dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+    .dot-online { background: var(--held); box-shadow: 0 0 8px var(--held); }
+    .dot-offline { background: var(--sold); box-shadow: 0 0 8px var(--sold); }
+
+    /* ================= MONITOR VIEW (LAPTOP 6) ================= */
+    .summary-grid {
+      display: grid;
+      grid-template-columns: repeat(6, minmax(0, 1fr));
+      gap: 7px;
+      flex-shrink: 0;
+    }
+
+    .stat-card {
+      background: linear-gradient(180deg, rgba(30, 41, 59, 0.72), rgba(15, 23, 42, 0.92));
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 5px 10px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 5px;
+    }
+    .stat-label { font-size: 9.5px; color: var(--muted); text-transform: uppercase; font-weight: 700; letter-spacing: 0.3px; }
+    .stat-sub { font-size: 9.5px; color: #94a3b8; }
+    .stat-value { font-size: 17px; font-weight: 800; line-height: 1.1; }
+
+    .monitor-bento {
+      flex: 1;
+      min-height: 0;
+      display: grid;
+      grid-template-columns: 1.08fr 1.06fr 0.94fr;
+      gap: 7px;
+    }
+    .bento-col { display: flex; flex-direction: column; gap: 7px; min-height: 0; }
+
+    /* Theater Screen & Seat Grid */
+    .screen-bar {
+      background: linear-gradient(180deg, rgba(56, 189, 248, 0.28), rgba(56, 189, 248, 0.02));
+      border-top: 2.5px solid #38bdf8;
+      border-radius: 50% 50% 0 0 / 12px 12px 0 0;
+      text-align: center;
+      padding: 2.5px;
+      font-size: 9.5px;
+      font-weight: 800;
+      letter-spacing: 2px;
+      color: #bae6fd;
+      margin-bottom: 5px;
+      flex-shrink: 0;
+      text-shadow: 0 0 10px rgba(56, 189, 248, 0.5);
+    }
+
+    .seat-grid {
+      display: grid;
+      grid-template-columns: 16px repeat(8, minmax(0, 1fr));
+      gap: 3.5px;
+      align-items: center;
+    }
+    .row-label { font-weight: 800; color: #64748b; text-align: center; font-size: 10px; }
+
+    .seat {
+      border-radius: 6px 6px 4px 4px;
+      padding: 3.5px 1px;
+      text-align: center;
+      font-size: 10px;
+      font-weight: 700;
+      border: 1.5px solid #334155;
+      background: #131f33;
+      color: #cbd5e1;
+      cursor: pointer;
+      transition: transform 0.12s ease, box-shadow 0.15s ease, border-color 0.15s ease;
+      user-select: none;
+      line-height: 1.1;
+    }
+    .seat:hover { transform: translateY(-1.5px); border-color: #94a3b8; }
+    .seat.available { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.45); color: #a7f3d0; }
+    .seat.selected { background: rgba(245, 158, 11, 0.28); border-color: #fbbf24; color: #fef3c7; box-shadow: 0 0 10px rgba(251, 191, 36, 0.4); }
+    .seat.wanted { background: rgba(245, 158, 11, 0.22); border-color: var(--wanted); color: #fde68a; }
+    .seat.held { background: rgba(34, 197, 94, 0.28); border-color: var(--held); color: #dcfce7; animation: pulseHeld 0.9s infinite alternate; }
+    .seat.held-crash { background: rgba(239, 68, 68, 0.3); border-color: #ef4444; color: #fecaca; animation: pulseCrash 0.55s infinite alternate; }
+    .seat.sold { background: rgba(239, 68, 68, 0.2); border-color: rgba(239, 68, 68, 0.6); color: #fecaca; cursor: default; }
+    .seat-tag { display: block; font-size: 8.2px; font-weight: 700; opacity: 0.92; }
+
+    @keyframes pulseHeld { from { box-shadow: 0 0 3px rgba(34,197,94,0.35); } to { box-shadow: 0 0 13px rgba(34,197,94,0.9); } }
+    @keyframes pulseCrash { from { box-shadow: 0 0 4px rgba(239,68,68,0.45); } to { box-shadow: 0 0 14px rgba(239,68,68,0.95); } }
+    @keyframes dashFlow { to { stroke-dashoffset: -24; } }
+    @keyframes spinHalo { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    @keyframes rippleOut {
+      0% { r: 22; opacity: 0.75; stroke-width: 2.2; }
+      100% { r: 34; opacity: 0; stroke-width: 0.5; }
+    }
+    .mesh-live-edge { stroke-dasharray: 4 8; animation: dashFlow 1.8s linear infinite; }
+    .halo-wanted { transform-box: fill-box; transform-origin: center; animation: spinHalo 4s linear infinite; }
+    .halo-held-ripple { animation: rippleOut 1.2s ease-out infinite; }
+    .halo-crash-ripple { animation: rippleOut 0.75s ease-out infinite; }
+
+    .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; font-size: 10px; color: var(--muted); flex-shrink: 0; }
+    .legend-item { display: inline-flex; align-items: center; gap: 3px; }
+    .swatch { width: 9px; height: 9px; border-radius: 3px; border: 1.5px solid transparent; }
+
+    .cs-banner {
+      background: rgba(9, 14, 28, 0.9);
+      border: 1px solid rgba(51, 65, 85, 0.8);
+      border-radius: 7px;
+      padding: 4px 8px;
+      margin-top: 4px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    /* Topology SVG */
+    .topo-wrap {
+      flex: 1;
+      min-height: 0;
+      background: radial-gradient(circle at 38% 50%, rgba(30, 58, 138, 0.22), rgba(7, 11, 22, 0.96) 70%);
+      border: 1px solid rgba(51, 65, 85, 0.7);
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+    }
+    svg.topo-svg { width: 100%; height: 100%; max-height: 240px; display: block; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 11px; }
+    th, td { text-align: left; padding: 3px 5px; border-bottom: 1px solid rgba(51, 65, 85, 0.5); white-space: nowrap; }
+    th { color: var(--muted); font-size: 9.5px; text-transform: uppercase; font-weight: 700; }
+    tbody tr:hover { background: rgba(51, 65, 85, 0.22); }
+
+    .matrix-table td, .matrix-table th { text-align: center; padding: 2.5px 3px; }
+    .cell-ok { background: rgba(34, 197, 94, 0.2); color: #86efac; font-weight: 700; border-radius: 4px; display: inline-block; width: 20px; }
+    .cell-fail { background: rgba(239, 68, 68, 0.25); color: #fca5a5; font-weight: 700; border-radius: 4px; display: inline-block; width: 20px; }
+    .cell-self { color: #475569; }
+
+    .log-box {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      background: rgba(6, 10, 20, 0.94);
+      border: 1px solid rgba(51, 65, 85, 0.78);
+      border-radius: 7px;
+      font-size: 10px;
+    }
+    .log-head {
+      position: sticky;
+      top: 0;
+      z-index: 2;
+      background: #0f172a;
+      border-bottom: 1px solid rgba(71, 85, 105, 0.8);
+      color: #94a3b8;
+      font-weight: 800;
+      font-size: 9px;
+      text-transform: uppercase;
+      display: grid;
+      grid-template-columns: 30px 46px 56px 46px 86px 1fr;
+      gap: 4px;
+      padding: 3.5px 6px;
+    }
+    .log-row {
+      display: grid;
+      grid-template-columns: 30px 46px 56px 46px 86px 1fr;
+      gap: 4px;
+      padding: 3px 6px;
+      border-bottom: 1px dashed rgba(51, 65, 85, 0.38);
+      align-items: center;
+    }
+    .log-row:last-child { border-bottom: none; }
+    .log-row:hover { background: rgba(30, 41, 59, 0.45); }
+    .log-tag {
+      display: inline-block;
+      padding: 0.5px 4px;
+      border-radius: 4px;
+      font-size: 8.8px;
+      font-weight: 800;
+      text-align: center;
+      border: 1px solid transparent;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sandbox-box {
+      margin-top: auto;
+      background: linear-gradient(135deg, rgba(30, 27, 75, 0.65), rgba(15, 23, 42, 0.9));
+      border: 1px solid rgba(129, 140, 248, 0.45);
+      border-radius: 8px;
+      padding: 6px 8px;
+      font-size: 10px;
+      flex-shrink: 0;
+    }
+
+    /* ================= BOOKING CLIENT VIEW (LAPTOP 1-5) ================= */
+    .booking-header {
+      flex-shrink: 0;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 5px 10px;
+    }
+
+    .movie-strip { flex-shrink: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 7px; }
+    .movie-card {
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 9px;
+      padding: 4px 8px;
+      display: flex;
+      gap: 8px;
+      align-items: center;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .movie-card:hover { border-color: #64748b; }
+    .movie-card.active { border-color: #38bdf8; background: linear-gradient(135deg, rgba(14, 165, 233, 0.14), rgba(99, 102, 241, 0.1)); box-shadow: 0 0 14px rgba(56, 189, 248, 0.18); }
+    .poster-svg { width: 34px; height: 42px; border-radius: 5px; flex-shrink: 0; overflow: hidden; box-shadow: 0 2px 6px rgba(0,0,0,0.4); }
+
+    .booking-body { flex: 1; min-height: 0; display: grid; grid-template-columns: 1.28fr 1fr; gap: 7px; }
+    .booking-body .seat { padding: 6.5px 2px; font-size: 11px; }
+
+    .form-label { display: block; font-size: 9.5px; color: var(--muted); margin-bottom: 2px; font-weight: 700; text-transform: uppercase; }
+    .input { width: 100%; background: #070d1b; border: 1px solid var(--border); color: var(--text); padding: 4.5px 8px; border-radius: 6px; font-size: 12px; }
+    .input:focus { outline: none; border-color: #38bdf8; }
+
+    .progress-bar-bg { width: 100%; height: 6px; background: #1e293b; border-radius: 999px; overflow: hidden; margin: 4px 0; }
+    .progress-bar-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #818cf8, #22c55e); transition: width 0.25s ease; }
+
+    .peer-reply-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin: 4px 0 3px; }
+    .peer-chip { border-radius: 6px; padding: 2.5px 4px; font-size: 10px; font-weight: 700; text-align: center; border: 1px solid var(--border); background: #0b1120; color: var(--muted); }
+    .peer-chip.ok { background: rgba(192, 132, 252, 0.18); border-color: rgba(192, 132, 252, 0.55); color: #f3e8ff; }
+    .peer-chip.wait { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.5); color: #fde68a; }
+    .peer-chip.off { background: rgba(239, 68, 68, 0.2); border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }
+    .peer-chip.excl { background: rgba(100, 116, 139, 0.16); border-color: #475569; color: #94a3b8; text-decoration: line-through; }
+
+    .local-log-wrap { flex: 1; min-height: 0; display: flex; flex-direction: column; margin-top: 2px; }
+    .local-log-box { flex: 1; min-height: 0; overflow-y: auto; background: rgba(6, 10, 20, 0.94); border: 1px solid rgba(51, 65, 85, 0.78); border-radius: 7px; font-size: 9.8px; }
+    .local-log-head {
+      position: sticky; top: 0; z-index: 2;
+      background: #0f172a; border-bottom: 1px solid rgba(71, 85, 105, 0.8);
+      color: #94a3b8; font-weight: 800; font-size: 8.8px; text-transform: uppercase;
+      display: grid; grid-template-columns: 44px 36px 76px 1fr; gap: 4px; padding: 3px 6px;
+    }
+    .local-log-row { display: grid; grid-template-columns: 44px 36px 76px 1fr; gap: 4px; padding: 2.5px 6px; border-bottom: 1px dashed rgba(51, 65, 85, 0.38); align-items: center; }
+    .local-log-row:last-child { border-bottom: none; }
+    .local-log-row:hover { background: rgba(30, 41, 59, 0.4); }
+
+    .ticket-stub {
+      border-radius: 8px;
+      padding: 6px 10px;
+      border: 1.5px dashed var(--held);
+      background: linear-gradient(135deg, rgba(20, 83, 45, 0.45), rgba(15, 23, 42, 0.85));
+      flex-shrink: 0;
+      display: none;
+    }
+
+    /* Compact 2-Row Local Footer */
+    .local-footer {
+      flex-shrink: 0;
+      background: linear-gradient(180deg, rgba(15, 23, 42, 0.95), rgba(11, 17, 32, 0.98));
+      border: 1px solid rgba(99, 102, 241, 0.35);
+      border-radius: 10px;
+      padding: 6px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .local-node-row { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; padding-bottom: 5px; border-bottom: 1px dashed rgba(51, 65, 85, 0.7); }
+    .local-fault-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; flex-wrap: wrap; }
+
+    /* ================= 6-LAPTOP LIVE WALL ================= */
+    .cluster-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); grid-template-rows: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .mini-laptop {
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 11px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      gap: 6px;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+    }
+    .mini-laptop.is-monitor { border-color: #6366f1; background: linear-gradient(155deg, rgba(30, 27, 75, 0.85), rgba(15, 23, 42, 0.95)); }
+    .mini-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+
+    /* ================= CS & LEASE CONFIG MODAL ================= */
+    .cs-modal-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 60;
+      background: rgba(2, 6, 23, 0.72);
+      backdrop-filter: blur(4px);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .cs-modal-backdrop.open { display: flex; }
+    .cs-modal {
+      width: 470px;
+      max-width: 96vw;
+      background: #0f172a;
+      border: 1.5px solid #4f46e5;
+      border-radius: 12px;
+      padding: 14px 16px;
+      box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+    .cs-mode-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+    .cs-mode-card {
+      border: 1.5px solid var(--border);
+      background: #070d1b;
+      border-radius: 8px;
+      padding: 8px 10px;
+      cursor: pointer;
+      transition: all 0.14s ease;
+    }
+    .cs-mode-card.active {
+      border-color: #38bdf8;
+      background: linear-gradient(135deg, rgba(14, 165, 233, 0.16), rgba(99, 102, 241, 0.12));
+    }
+    .preset-row { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+    .node-cfg-grid { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 5px; }
+    .node-cfg-item {
+      background: #070d1b;
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 4px;
+      text-align: center;
+    }
+    .node-cfg-item select { width: 100%; margin-top: 3px; font-size: 9.5px; padding: 2px; }
+  </style>
+</head>
+<body>
+
+  <!-- TOP MASTER BAR (44px) -->
+  <div class="preview-bar">
+    <div class="brand">
+      <span class="brand-logo">🎬</span>
+      <span>DISTRIBUTED CINEMA</span>
+    </div>
+
+    <div class="view-tabs">
+      <button class="btn active" id="tab-monitor" onclick="switchView('monitor')">🖥️ Laptop 6: Monitor + Storage</button>
+      <button class="btn" id="tab-booking" onclick="switchView('booking')">💻 Laptop 1–5: Booking</button>
+      <button class="btn" id="tab-overview" onclick="switchView('overview')">🧩 6 Máy (Live)</button>
+    </div>
+
+    <div class="sim-controls">
+      <button class="btn mode-fd" id="btn-fault-mode" onclick="toggleFaultMode()" title="Đổi giữa Bản Tiêu chuẩn (STRICT_RA) và Bản Nâng cao (FD_LEASE) rồi Reset cả 5 máy">
+        🛡️ Bản Nâng cao (FD + Lease)
+      </button>
+      <button class="btn" id="btn-cs-config" onclick="openCsModal()" title="Tự cấu hình thời gian giữ CS (0s tốc độ thật đến 60s), chế độ Giữ tay (Manual Hold), Lease TTL và cấu hình riêng từng Node">
+        ⚙️ CS: 2.0s | Lease: 5s
+      </button>
+      <select class="select" id="scenario-select">
+        <optgroup label="Tình huống đặt vé chung (Tự nhiên)">
+          <option value="TC01">1 máy bất kỳ đặt ghế trống</option>
+          <option value="TC02" selected>5 máy bấm cùng lúc vào 1 ghế (Lamport thật)</option>
+          <option value="TC03">5 máy bấm cùng lúc đặt 5 ghế khác nhau</option>
+        </optgroup>
+        <optgroup label="Tình huống sự cố & Tái gia nhập (Ngẫu nhiên)">
+          <option value="A">Kịch bản A — 1 máy bất kỳ sập khi RELEASED</option>
+          <option value="B">Kịch bản B — Máy vừa thắng vào HELD bị sập</option>
+          <option value="C">Kịch bản C — Máy đang WANTED bị sập</option>
+          <option value="D1">Kịch bản D1 — 1 máy bị Lag / Packet Loss</option>
+          <option value="D2">Kịch bản D2 — Chia mạng Partition (3–2)</option>
+          <option value="E">Kịch bản E — Máy vừa sập bấm Tái gia nhập</option>
+          <option value="F">Kịch bản F — Mạng lag (False Positive Lag)</option>
+        </optgroup>
+      </select>
+      <button class="btn primary" onclick="runSelectedScenario()">▶ Chạy</button>
+      <button class="btn success" onclick="monitorResetCluster()" title="Laptop 6 gửi POST /internal/demo/reset tới 5 Node + TRUNCATE DB (< 50ms)">🔄 Reset cụm</button>
+    </div>
+  </div>
+
+  <div class="container">
+
+    <!-- ==================== VIEW 1: LAPTOP 6 MONITOR + STORAGE GATEWAY ==================== -->
+    <section id="view-monitor" class="view-panel active">
+      <div class="summary-grid">
+        <div class="stat-card">
+          <div><div class="stat-label">Active / Epoch</div><div class="stat-sub mono" id="m-run">Ep1 • demo-001</div></div>
+          <div class="stat-value mono" id="m-online">5/5</div>
+        </div>
+        <div class="stat-card">
+          <div><div class="stat-label">REQUEST (Logic)</div><div class="stat-sub" id="m-retry-sub">Retry: 0</div></div>
+          <div class="stat-value mono" style="color: var(--req)" id="m-req">0</div>
+        </div>
+        <div class="stat-card">
+          <div><div class="stat-label">REPLY (Logic)</div><div class="stat-sub" id="m-quorum-sub">Cần 4/4 peer</div></div>
+          <div class="stat-value mono" style="color: var(--rep)" id="m-rep">0</div>
+        </div>
+        <div class="stat-card">
+          <div><div class="stat-label">CS Lease / Fence</div><div class="stat-sub mono" id="m-fence-sub">Fence #0</div></div>
+          <div class="stat-value mono" style="color: var(--held); font-size:14.5px;" id="m-lease-val">IDLE</div>
+        </div>
+        <div class="stat-card">
+          <div><div class="stat-label">SOLD / REJ</div><div class="stat-sub">PG 127.0.0.1</div></div>
+          <div class="stat-value mono"><span style="color:var(--held)" id="m-success">2</span>/<span style="color:var(--sold)" id="m-reject">0</span></div>
+        </div>
+        <div class="stat-card">
+          <div><div class="stat-label">DAG Mutex</div><div class="stat-sub" id="m-mode-sub">FD_LEASE</div></div>
+          <div class="stat-value" id="m-mutex" style="font-size:14px; color:var(--held)">PASS ✓</div>
+        </div>
+      </div>
+
+      <div class="monitor-bento">
+        <!-- COL 1: Live Seat Map + Filterable Event Log -->
+        <div class="bento-col">
+          <div class="card" style="flex-shrink: 0;">
+            <div class="card-header">
+              <div class="card-title">🎟️ Live Seat Map (Storage WS + RA)</div>
+              <div style="display:flex; gap:4px; align-items:center;">
+                <select class="select" id="monitor-showtime-select" style="padding:1px 5px; font-size:10px; max-width:140px;" onchange="changeShowtime(this.value)">
+                  <option value="101">Suất #101 • Interstellar</option>
+                  <option value="102">Suất #102 • Inception</option>
+                  <option value="103">Suất #103 • Dune: Part 2</option>
+                </select>
+                <span class="pill pill-epoch mono" id="m-epoch-pill">Ep 1</span>
+              </div>
+            </div>
+            <div class="screen-bar" id="m-screen-title">MÀN HÌNH — INTERSTELLAR • PHÒNG 1 • 18:00 (85.000đ)</div>
+            <div class="seat-grid" id="monitor-seat-grid"></div>
+            <div class="legend">
+              <span class="legend-item"><span class="swatch" style="background:rgba(16,185,129,0.2); border-color:#10b981"></span>Trống</span>
+              <span class="legend-item"><span class="swatch" style="background:rgba(245,158,11,0.25); border-color:#f59e0b"></span>WANTED</span>
+              <span class="legend-item"><span class="swatch" style="background:rgba(34,197,94,0.3); border-color:#22c55e"></span>HELD</span>
+              <span class="legend-item"><span class="swatch" style="background:rgba(239,68,68,0.25); border-color:#ef4444"></span>SOLD/Crash</span>
+            </div>
+            <div class="cs-banner">
+              <div class="mono" style="font-size:10px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" id="m-priority-chain">Bấm ▶ Chạy để xem 5 máy tranh chấp tự nhiên bằng Lamport Clock!</div>
+              <div style="display:flex; align-items:center; gap:5px; flex-shrink:0;">
+                <button class="btn success" id="btn-m-release-cs" style="display:none; padding:1.5px 7px; font-size:9.8px;" onclick="releaseActiveMonitorCs()">✅ Commit &amp; Thoát CS</button>
+                <span class="pill pill-released mono" id="m-active-res">101:A05</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="card" style="flex: 1;">
+            <div class="card-header">
+              <div class="card-title">📜 Live Event Log</div>
+              <div style="display:flex; gap:3px; align-items:center;">
+                <button class="btn chip-filter active" id="flt-ALL" onclick="setLogFilter('ALL')">Tất cả</button>
+                <button class="btn chip-filter" id="flt-RA" onclick="setLogFilter('RA')">RA</button>
+                <button class="btn chip-filter" id="flt-FD" onclick="setLogFilter('FD')">FD/Lease</button>
+                <button class="btn chip-filter" id="flt-DB" onclick="setLogFilter('DB')">Storage/DB</button>
+                <select class="select" id="flt-node" style="padding:1px 4px; font-size:9.5px; max-width:62px;" onchange="setLogNodeFilter(this.value)">
+                  <option value="ALL">5 Máy</option>
+                  <option value="N1">N1</option>
+                  <option value="N2">N2</option>
+                  <option value="N3">N3</option>
+                  <option value="N4">N4</option>
+                  <option value="N5">N5</option>
+                </select>
+                <span class="mono" style="font-size:9.5px; color:var(--muted); margin-left:2px;" id="m-log-count">0</span>
+              </div>
+            </div>
+            <div class="log-box mono" id="m-event-log"></div>
+          </div>
+        </div>
+
+        <!-- COL 2: 2-Layer Topology (P2P :8080 vs Storage Gateway :8090 -> PG 127.0.0.1) + Node Table -->
+        <div class="bento-col">
+          <div class="card" style="flex: 1.06;">
+            <div class="card-header">
+              <div class="card-title">🕸️ Kiến trúc 2 Tầng: P2P Full-Mesh (:8080) &amp; Storage (:8090)</div>
+              <div style="display:flex; gap:4px;">
+                <span class="pill pill-req">REQ</span>
+                <span class="pill pill-rep">REP</span>
+                <span class="pill pill-held">DB WRITE</span>
+                <span class="pill pill-offline" id="m-part-badge" style="display:none;">PARTITION 3–2</span>
+              </div>
+            </div>
+            <div class="topo-wrap">
+              <svg class="topo-svg" viewBox="0 0 480 228" id="topo-svg">
+                <defs>
+                  <marker id="arrow-req" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+                    <path d="M 0 1.5 L 9.5 5 L 0 8.5 z" fill="#38bdf8" />
+                  </marker>
+                  <marker id="arrow-rep" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+                    <path d="M 0 1.5 L 9.5 5 L 0 8.5 z" fill="#c084fc" />
+                  </marker>
+                  <marker id="arrow-db" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+                    <path d="M 0 1.5 L 9.5 5 L 0 8.5 z" fill="#22c55e" />
+                  </marker>
+                  <marker id="arrow-join" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.5" markerHeight="5.5" orient="auto">
+                    <path d="M 0 1.5 L 9.5 5 L 0 8.5 z" fill="#818cf8" />
+                  </marker>
+                  <filter id="glow-pkt" x="-40%" y="-40%" width="180%" height="180%">
+                    <feGaussianBlur stdDeviation="2.2" result="blur" />
+                    <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+                  </filter>
+                </defs>
+                <!-- Control Plane zone label -->
+                <rect x="8" y="6" width="298" height="216" rx="10" fill="rgba(15,23,42,0.45)" stroke="rgba(56,189,248,0.28)" stroke-dasharray="4 3" />
+                <text x="157" y="19" fill="#7dd3fc" font-size="8.6" font-weight="800" text-anchor="middle">CONTROL PLANE: 5 PEER FULL-MESH (:8080) — REALTIME P2P</text>
+
+                <g id="topo-edges"></g>
+                <g id="topo-packets"></g>
+                <g id="topo-nodes"></g>
+
+                <!-- Laptop 6: Monitor + Stateless Storage Gateway + Internal PG 127.0.0.1 -->
+                <rect x="318" y="14" width="152" height="202" rx="10" fill="rgba(23,37,84,0.65)" stroke="#6366f1" stroke-width="1.4" stroke-dasharray="4 3" />
+                <text x="394" y="30" fill="#c7d2fe" font-size="9.5" font-weight="800" text-anchor="middle">LAPTOP 6 (:8090)</text>
+
+                <!-- Monitor Collector box -->
+                <rect x="330" y="40" width="128" height="40" rx="7" fill="#0f172a" stroke="#818cf8" stroke-width="1.2" />
+                <text x="394" y="56" fill="#e0e7ff" font-size="9.5" font-weight="700" text-anchor="middle">Monitor Collector</text>
+                <text x="394" y="70" fill="#94a3b8" font-size="8.2" text-anchor="middle" id="svg-ingest-lbl">/internal/events • ON</text>
+
+                <!-- Storage API box -->
+                <rect x="330" y="92" width="128" height="44" rx="7" fill="#0f172a" stroke="#22c55e" stroke-width="1.2" id="svg-storage-box" />
+                <text x="394" y="109" fill="#bbf7d0" font-size="9.5" font-weight="700" text-anchor="middle">Storage Gateway</text>
+                <text x="394" y="121" fill="#94a3b8" font-size="8" text-anchor="middle">/internal/storage/*</text>
+                <text x="394" y="131" fill="#86efac" font-size="7.5" text-anchor="middle">Stateless • Không khóa CS</text>
+
+                <!-- Localhost link to PG -->
+                <line x1="394" y1="136" x2="394" y2="156" stroke="#22c55e" stroke-width="1.8" marker-end="url(#arrow-db)" />
+                <text x="433" y="150" fill="#86efac" font-size="7.5" font-weight="700" text-anchor="middle">127.0.0.1</text>
+
+                <!-- PostgreSQL internal box -->
+                <rect x="330" y="158" width="128" height="48" rx="7" fill="#064e3b" stroke="#10b981" stroke-width="1.4" />
+                <text x="394" y="175" fill="#ecfdf5" font-size="10" font-weight="800" text-anchor="middle">🐘 PostgreSQL 18</text>
+                <text x="394" y="188" fill="#a7f3d0" font-size="8" text-anchor="middle">Pool cục bộ (max=15)</text>
+                <text x="394" y="200" fill="#fcd34d" font-size="7.8" font-weight="700" text-anchor="middle">🔒 Cổng 5432 đóng ra LAN</text>
+              </svg>
+            </div>
+          </div>
+
+          <div class="card" style="flex: 0.94;">
+            <div class="card-header">
+              <div class="card-title">📊 Trạng thái 5 Node (Bấm hàng để mở máy)</div>
+              <span class="mono" style="font-size:10px; color:var(--muted)">Epoch / Lamport / Reply</span>
+            </div>
+            <div style="overflow:auto; flex:1;">
+              <table>
+                <thead>
+                  <tr><th>ID</th><th>Ep</th><th>Clk</th><th>TS</th><th>Rep</th><th>State</th><th>Fault</th></tr>
+                </thead>
+                <tbody id="m-node-table"></tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- COL 3: Connectivity Matrix + Telemetry Toggle + Sandbox Proof -->
+        <div class="bento-col">
+          <div class="card" style="flex: 1;">
+            <div class="card-header">
+              <div class="card-title">📡 Kết nối cụm 6 Laptop</div>
+              <div style="display:flex; gap:4px;">
+                <button class="btn" id="btn-ingest-toggle" style="padding:2px 6px; font-size:9.5px;" onclick="toggleTelemetryIngest()" title="TC11: Tắt riêng thu thập log Monitor, Storage API vẫn chạy bình thường!">Log: ON</button>
+                <button class="btn primary" style="padding:2px 7px; font-size:10px;" onclick="runConnectivityCheck()">🔍 Check</button>
+              </div>
+            </div>
+
+            <div style="font-size:10px; color:var(--muted); margin-bottom:3px; font-weight:700;">1. Monitor ↔ 5 Node (:8080) &amp; Storage ↔ PG (127.0.0.1)</div>
+            <table style="margin-bottom: 6px;">
+              <thead>
+                <tr><th>Node</th><th>FD Status</th><th>RTT</th><th>Ep</th><th>Storage</th></tr>
+              </thead>
+              <tbody id="m-conn-table"></tbody>
+            </table>
+
+            <div style="font-size:10px; color:var(--muted); margin-bottom:3px; font-weight:700;">
+              2. Ma trận Full-Mesh 5×5 (<span id="m-mesh-count" class="mono" style="color:var(--held)">20/20</span> hướng • 2 cổng LAN)
+            </div>
+            <table class="matrix-table" id="m-mesh-table"></table>
+
+            <!-- Sandbox TC17 vs TC18 Mini-Control (Proves Laptop 6 does NOT coordinate CS!) -->
+            <div class="sandbox-box">
+              <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                <span style="font-weight:800; color:#c7d2fe;">🧪 Chứng minh Sandbox (TC17 vs TC18)</span>
+                <span class="mono" style="font-size:9.5px; color:#94a3b8;" id="sandbox-result-pill">Chưa chạy</span>
+              </div>
+              <div style="color:#cbd5e1; font-size:9.8px; margin-bottom:5px;" id="sandbox-desc">
+                Tắt RA gọi song song <code>/internal/storage/sandbox-book</code> sẽ bị <b>Double Booking</b> → chứng minh Laptop 6 <b>không</b> điều phối CS!
+              </div>
+              <div style="display:flex; gap:5px;">
+                <button class="btn danger" style="flex:1; justify-content:center; padding:3px 6px; font-size:10px;" onclick="runSandboxDemo(false)">⚡ Tắt RA (TC17)</button>
+                <button class="btn success" style="flex:1; justify-content:center; padding:3px 6px; font-size:10px;" onclick="runSandboxDemo(true)">🛡️ Bật RA (TC18)</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 2: LAPTOP 1-5 BOOKING CLIENT ==================== -->
+    <section id="view-booking" class="view-panel">
+      <div class="booking-header">
+        <div style="display:flex; align-items:center; gap:7px;">
+          <span style="font-size:13.5px; font-weight:800;">🎬 BOOKING CLIENT</span>
+          <span class="pill pill-held mono" id="b-node-badge">Node 01 • 192.168.1.101:8080</span>
+          <span class="pill pill-epoch mono" id="b-epoch-badge">Epoch 1</span>
+          <span class="pill pill-released mono" id="b-mode-badge">FD_LEASE</span>
+          <button class="btn" id="btn-b-cs-cfg" style="padding:1.5px 7px; font-size:10px;" onclick="openCsModal()" title="Tự chỉnh thời gian giữ CS / Giữ tay (Manual Hold) cho máy này hoặc toàn cụm">⚙️ CS: 2.0s</button>
+          <span class="pill pill-req mono" title="5 máy không chứa mật khẩu DB, gọi qua Laptop 6 Storage API">Storage → :8090</span>
+          <span style="font-size:11px; color:var(--muted);" id="b-online-status"><span class="dot dot-online"></span> Online</span>
+        </div>
+
+        <div style="display:flex; align-items:center; gap:4px;">
+          <span style="font-size:10.5px; color:var(--muted);">Xem Laptop:</span>
+          <button class="btn active" id="pick-n1" onclick="selectBookingNode(1)">N1</button>
+          <button class="btn" id="pick-n2" onclick="selectBookingNode(2)">N2</button>
+          <button class="btn" id="pick-n3" onclick="selectBookingNode(3)">N3</button>
+          <button class="btn" id="pick-n4" onclick="selectBookingNode(4)">N4</button>
+          <button class="btn" id="pick-n5" onclick="selectBookingNode(5)">N5</button>
+        </div>
+      </div>
+
+      <!-- Switchable Movie Cards with Custom Inline SVG Posters (100% Offline) -->
+      <div class="movie-strip">
+        <div class="movie-card active" id="mv-101" onclick="changeShowtime('101')">
+          <svg class="poster-svg" viewBox="0 0 40 50">
+            <defs><linearGradient id="g1" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#0f172a"/></linearGradient></defs>
+            <rect width="40" height="50" fill="url(#g1)"/>
+            <circle cx="20" cy="21" r="10" fill="none" stroke="#bae6fd" stroke-width="1.6"/>
+            <ellipse cx="20" cy="21" rx="16" ry="4" fill="none" stroke="#38bdf8" stroke-width="1.3" transform="rotate(-18 20 21)"/>
+            <circle cx="20" cy="21" r="5" fill="#020617"/>
+            <text x="20" y="44" fill="#e0f2fe" font-size="7" font-weight="800" text-anchor="middle">101</text>
+          </svg>
+          <div>
+            <div style="font-weight:800; font-size:11.5px;">Interstellar • Suất #101 (18:00)</div>
+            <div style="font-size:10px; color:#7dd3fc;">Phòng 1 • Sci-Fi 169p • <b>85.000đ</b></div>
+          </div>
+        </div>
+        <div class="movie-card" id="mv-102" onclick="changeShowtime('102')">
+          <svg class="poster-svg" viewBox="0 0 40 50">
+            <defs><linearGradient id="g2" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#7c3aed"/><stop offset="100%" stop-color="#1e1b4b"/></linearGradient></defs>
+            <rect width="40" height="50" fill="url(#g2)"/>
+            <polygon points="20,8 28,26 20,33 12,26" fill="none" stroke="#ddd6fe" stroke-width="1.6"/>
+            <line x1="20" y1="8" x2="20" y2="33" stroke="#c4b5fd" stroke-width="1"/>
+            <text x="20" y="44" fill="#ede9fe" font-size="7" font-weight="800" text-anchor="middle">102</text>
+          </svg>
+          <div>
+            <div style="font-weight:800; font-size:11.5px;">Inception • Suất #102 (19:30)</div>
+            <div style="font-size:10px; color:#c4b5fd;">Phòng 2 • Hành động 148p • <b>85.000đ</b></div>
+          </div>
+        </div>
+        <div class="movie-card" id="mv-103" onclick="changeShowtime('103')">
+          <svg class="poster-svg" viewBox="0 0 40 50">
+            <defs><linearGradient id="g3" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#d97706"/><stop offset="100%" stop-color="#451a03"/></linearGradient></defs>
+            <rect width="40" height="50" fill="url(#g3)"/>
+            <circle cx="20" cy="18" r="8" fill="#fde68a" opacity="0.85"/>
+            <path d="M0,36 Q14,24 26,32 T40,30 L40,50 L0,50 Z" fill="#78350f"/>
+            <text x="20" y="45" fill="#fef3c7" font-size="7" font-weight="800" text-anchor="middle">103</text>
+          </svg>
+          <div>
+            <div style="font-weight:800; font-size:11.5px;">Dune: Part Two • Suất #103 (21:00)</div>
+            <div style="font-size:10px; color:#fcd34d;">Phòng 1 • Viễn tưởng 166p • <b>95.000đ</b></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="booking-body">
+        <div class="card" style="justify-content: center;">
+          <div class="card-header">
+            <div class="card-title" id="b-seatmap-title">🪑 Sơ đồ ghế — Phòng 1 • Suất #101 (18:00)</div>
+            <span style="font-size:10.5px; color:var(--muted);">1 ghế/lượt • Đọc qua Storage API</span>
+          </div>
+          <div class="screen-bar" id="b-screen-title">MÀN HÌNH CHIẾU — INTERSTELLAR</div>
+          <div class="seat-grid" id="booking-seat-grid"></div>
+          <div class="legend">
+            <span class="legend-item"><span class="swatch" style="background:rgba(16,185,129,0.2); border-color:#10b981"></span>Ghế trống</span>
+            <span class="legend-item"><span class="swatch" style="background:rgba(245,158,11,0.3); border-color:#fbbf24"></span>Đang chọn (cục bộ)</span>
+            <span class="legend-item"><span class="swatch" style="background:rgba(239,68,68,0.25); border-color:#ef4444"></span>Đã bán (SOLD)</span>
+          </div>
+        </div>
+
+        <div class="card" style="gap: 5px;">
+          <div class="card-header" style="margin-bottom:1px;">
+            <div class="card-title">🎫 Đặt vé &amp; Tiến trình RA</div>
+            <span class="pill pill-released mono" id="b-job-status">IDLE</span>
+          </div>
+
+          <div style="display:grid; grid-template-columns: 1.2fr 0.75fr 0.85fr; gap:6px; align-items:end; flex-shrink:0;">
+            <div>
+              <label class="form-label">Khách hàng (tên giả)</label>
+              <input class="input" id="b-customer-name" value="Guest N1" />
+            </div>
+            <div style="background:#070d1b; padding:3px 7px; border-radius:7px; border:1px solid var(--border);">
+              <div style="font-size:9px; color:var(--muted);">Ghế chọn</div>
+              <div class="mono" style="font-size:13.5px; font-weight:800; color:#fbbf24;" id="b-selected-seat">A05</div>
+            </div>
+            <div style="background:#070d1b; padding:3px 7px; border-radius:7px; border:1px solid var(--border);">
+              <div style="font-size:9px; color:var(--muted);">Giá (Storage)</div>
+              <div class="mono" style="font-size:13.5px; font-weight:800;" id="b-seat-price">85.000đ</div>
+            </div>
+          </div>
+
+          <div style="display:flex; gap:6px; flex-shrink:0;">
+            <button class="btn primary" id="b-submit-btn" style="flex:1; justify-content:center; padding:6px; font-size:12px;" onclick="submitBookingFromUI()">
+              Xác nhận đặt vé (Gửi REQUEST tới các Peer đang sống)
+            </button>
+            <button class="btn success" id="btn-b-release-cs" style="display:none; justify-content:center; padding:6px 10px; font-size:11.5px;" onclick="commitAndExitCs(currentBookingNode)">
+              ✅ Commit &amp; Thoát CS
+            </button>
+          </div>
+
+          <div style="background:rgba(7,13,27,0.9); border:1px solid var(--border); border-radius:8px; padding:5px 8px; flex-shrink:0;">
+            <div style="display:flex; justify-content:space-between; font-size:11px; font-weight:700;">
+              <span id="b-progress-label">Sẵn sàng gửi yêu cầu đặt vé</span>
+              <span class="mono" id="b-reply-ratio">REPLY: 0 / 4</span>
+            </div>
+            <div class="progress-bar-bg">
+              <div class="progress-bar-fill" id="b-progress-bar" style="width:0%"></div>
+            </div>
+            <div class="peer-reply-grid mono" id="b-peer-replies"></div>
+            <div style="font-size:10px; color:var(--muted);" id="b-progress-detail">
+              Tự bấm 💀 DEAD / 🐢 Lag / 🔄 Tái gia nhập ngay ở thanh dưới để kiểm chứng thực tế.
+            </div>
+          </div>
+
+          <div class="local-log-wrap">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:2px; flex-shrink:0;">
+              <span style="font-size:10px; font-weight:800; color:#cbd5e1; text-transform:uppercase;">📜 Log nhận REPLY &amp; FD / Re-join cục bộ</span>
+              <span class="mono" style="font-size:9.5px; color:var(--muted);" id="b-local-log-count">0 dòng</span>
+            </div>
+            <div class="local-log-box mono" id="b-local-log"></div>
+          </div>
+
+          <div class="ticket-stub" id="b-ticket-box"></div>
+        </div>
+      </div>
+
+      <!-- Compact 2-Row Footer: Local Node Info + Local Fault Controls -->
+      <div class="local-footer">
+        <div class="local-node-row">
+          <div>
+            <div style="font-size:9px; color:var(--muted); text-transform:uppercase; font-weight:700;">Local Node</div>
+            <div class="mono" style="font-weight:700; font-size:11px;" id="b-ln-ip">Node 1 • 192.168.1.101</div>
+          </div>
+          <div>
+            <div style="font-size:9px; color:var(--muted); text-transform:uppercase; font-weight:700;">Clock / TS / Lease</div>
+            <div class="mono" style="font-weight:700; font-size:11px;" id="b-ln-clock">Clk:0 | TS:— | Lease:—</div>
+          </div>
+          <div>
+            <div style="font-size:9px; color:var(--muted); text-transform:uppercase; font-weight:700;">RA State &amp; Synced</div>
+            <div id="b-ln-state"><span class="pill pill-released">RELEASED</span></div>
+          </div>
+          <div>
+            <div style="font-size:9px; color:var(--muted); text-transform:uppercase; font-weight:700;">Active Peers &amp; Defer</div>
+            <div class="mono" style="font-size:10.5px;" id="b-ln-peers">N2✓ N3✓ N4✓ N5✓ | Defer:—</div>
+          </div>
+        </div>
+
+        <div class="local-fault-row">
+          <div style="display:flex; align-items:center; gap:6px;">
+            <span style="font-size:10.5px; font-weight:800; color:#e2e8f0;" id="b-fault-title">🎛️ Tự giả lập sự cố trên Node 1:</span>
+            <span class="pill pill-held mono" id="b-active-fault-pill">NONE (ALIVE)</span>
+          </div>
+          <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap;">
+            <button class="btn danger" id="btn-local-dead" onclick="triggerNodeFault(currentBookingNode, 'DEAD')">💀 Giả lập DEAD</button>
+            <button class="btn warn" id="btn-local-lag" onclick="triggerNodeFault(currentBookingNode, 'LAG_TIMEOUT')">🐢 Lag / Timeout</button>
+            <button class="btn warn" id="btn-local-part" onclick="triggerNodeFault(currentBookingNode, 'PARTITION')">✂️ Tách mạng (3–2)</button>
+            <button class="btn success" id="btn-local-rejoin" onclick="recoverAndRejoinNode(currentBookingNode)">🔄 Tắt lỗi &amp; Tái gia nhập</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ==================== VIEW 3: 6-LAPTOP LIVE WALL ==================== -->
+    <section id="view-overview" class="view-panel">
+      <div class="card" style="flex-shrink:0; padding:5px 10px; flex-direction:row; justify-content:space-between; align-items:center;">
+        <div class="card-title">🧩 Toàn cảnh 6 Laptop Live — Tự do bấm Đặt vé / DEAD / Lag / Tái gia nhập trên bất kỳ máy nào!</div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <button class="btn primary" style="padding:2.5px 8px; font-size:10.5px;" onclick="simFiveContention(false)">🔥 5 máy bấm cùng lúc vào ghế trống</button>
+          <span class="pill pill-epoch mono" id="ov-mode-pill">Mode: FD_LEASE • Epoch 1 • Active: 5/5</span>
+        </div>
+      </div>
+      <div class="cluster-grid" id="overview-grid"></div>
+    </section>
+  </div>
+
+  <!-- FLOATING CS & LEASE CONFIGURATION MODAL -->
+  <div class="cs-modal-backdrop" id="cs-modal-backdrop" onclick="if(event.target===this) closeCsModal()">
+    <div class="cs-modal">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <div style="font-weight:800; font-size:13.5px; color:#e0e7ff;">⚙️ Tự cấu hình Critical Section (CS) &amp; Lease TTL</div>
+        <button class="btn" style="padding:2px 7px;" onclick="closeCsModal()">✕</button>
+      </div>
+
+      <div style="font-size:11px; color:var(--muted);">
+        API thật: <code style="color:#93c5fd">POST /api/demo/cs-config</code> (toàn cụm) &amp; <code style="color:#93c5fd">POST /api/node/cs/config</code> (từng Node). Bạn có thể chạy tốc độ thật (<b>0s</b>), tự nhập số giây giữ CS, hoặc bật <b>Giữ tay (Manual Hold)</b> để chủ động bấm thoát CS khi demo.
+      </div>
+
+      <div class="cs-mode-grid">
+        <div class="cs-mode-card active" id="cs-card-auto" onclick="selectCsModalMode('AUTO')">
+          <div style="font-weight:800; font-size:12px; color:#7dd3fc;">⚡ Tự động (AUTO)</div>
+          <div style="font-size:10.5px; color:var(--muted); margin-top:2px;">Giữ CS đúng số giây bạn nhập (0s = ghi PG tức thì như thực tế) rồi tự Commit &amp; xả REPLY.</div>
+        </div>
+        <div class="cs-mode-card" id="cs-card-manual" onclick="selectCsModalMode('MANUAL_HOLD')">
+          <div style="font-weight:800; font-size:12px; color:#86efac;">✋ Giữ tay (MANUAL_HOLD)</div>
+          <div style="font-size:10.5px; color:var(--muted); margin-top:2px;">Vào HELD sẽ đứng yên cho tới khi bạn bấm <b>✅ Commit &amp; Thoát CS</b> (hoặc hết Lease TTL).</div>
+        </div>
+      </div>
+
+      <div style="display:grid; grid-template-columns: 1fr 1fr; gap:10px;">
+        <div id="cfg-hold-group">
+          <label class="form-label">Thời gian giữ CS (giây — 0s = chạy thật)</label>
+          <input class="input mono" type="number" id="cfg-cs-hold" min="0" max="60" step="0.1" value="2.0" />
+          <div class="preset-row">
+            <button class="btn chip-filter" onclick="setCsHoldPreset(0)">0s (Thật)</button>
+            <button class="btn chip-filter" onclick="setCsHoldPreset(1.5)">1.5s</button>
+            <button class="btn chip-filter" onclick="setCsHoldPreset(3)">3s</button>
+            <button class="btn chip-filter" onclick="setCsHoldPreset(8)">8s</button>
+          </div>
+        </div>
+        <div>
+          <label class="form-label">CS Lease TTL — T_lease (giây, FD_LEASE)</label>
+          <input class="input mono" type="number" id="cfg-lease-ttl" min="2" max="60" step="0.5" value="5.0" />
+          <div class="preset-row">
+            <button class="btn chip-filter" onclick="setLeasePreset(3)">3s</button>
+            <button class="btn chip-filter" onclick="setLeasePreset(5)">5s</button>
+            <button class="btn chip-filter" onclick="setLeasePreset(10)">10s</button>
+            <button class="btn chip-filter" onclick="setLeasePreset(20)">20s</button>
+          </div>
+        </div>
+      </div>
+
+      <div>
+        <label class="form-label">Ghi đè riêng từng Node (tùy chọn — mỗi Laptop có thể tự set khác nhau)</label>
+        <div class="node-cfg-grid" id="cfg-node-overrides"></div>
+      </div>
+
+      <div style="font-size:10.5px; color:#fde68a; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.35); border-radius:7px; padding:6px 8px;">
+        💡 <b>Mẹo kiểm chứng Lease:</b> Ở chế độ <code>FD_LEASE</code>, nếu bạn đặt <code>CS Hold &gt; Lease TTL</code> hoặc dùng <code>MANUAL_HOLD</code> quá hạn <code>T_lease</code> mà chưa bấm Commit, hệ thống sẽ tự kích hoạt <b>LEASE_EXPIRED</b> + tăng Epoch &amp; Fencing Token y như khi Node bị treo!
+      </div>
+
+      <div style="display:flex; justify-content:flex-end; gap:6px;">
+        <button class="btn" onclick="closeCsModal()">Đóng</button>
+        <button class="btn primary" onclick="applyCsConfig()">💾 Áp dụng ngay (Không reset)</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const ROWS = ["A", "B", "C", "D", "E"];
+    const COLS = [1, 2, 3, 4, 5, 6, 7, 8];
+    const SHOWTIMES = {
+      "101": { id: "101", title: "Interstellar", room: "Phòng 1", time: "18:00", price: "85.000đ" },
+      "102": { id: "102", title: "Inception", room: "Phòng 2", time: "19:30", price: "85.000đ" },
+      "103": { id: "103", title: "Dune: Part Two", room: "Phòng 1", time: "21:00", price: "95.000đ" }
+    };
+    const NODE_RADIUS = 20;
+    // Regular pentagon centered at (157, 124), radius = 78 -> every edge has clean symmetric spacing!
+    const NODE_POS = {
+      1: { x: 157, y: 46 },
+      2: { x: 231, y: 100 },
+      3: { x: 203, y: 187 },
+      4: { x: 111, y: 187 },
+      5: { x: 83,  y: 100 }
+    };
+    const STORAGE_BOX = { x: 330, y: 92, w: 128, h: 44 };
+
+    let faultMode = "FD_LEASE"; // "FD_LEASE" | "STRICT_RA"
+    let currentShowtime = "101";
+    let logFilter = "ALL"; // ALL | RA | FD | DB
+    let logNodeFilter = "ALL"; // ALL | N1..N5
+    let sessionStartMs = performance.now();
+    let state = null;
+    let activeTimers = [];
+    let leaseInterval = null;
+    let activeCsSessions = {}; // { [nodeId]: { nodeId, seatLabel, onDone, timerId, leaseTimerId, released } }
+    let currentBookingNode = 1;
+    let selectedSeatByNode = { 1: "A05", 2: "A05", 3: "A05", 4: "A05", 5: "A05" };
+
+    // User-configurable CS & Lease settings (cluster default + per-node override)
+    let csConfig = {
+      mode: "AUTO",       // "AUTO" | "MANUAL_HOLD"
+      holdSec: 2.0,       // 0 = tốc độ thực tế (~0ms delay), hoặc bất kỳ số giây nào (0..60)
+      leaseTtlSec: 5.0,   // T_lease cho FD_LEASE (2..60s)
+      nodeOverrides: { 1: "INHERIT", 2: "INHERIT", 3: "INHERIT", 4: "INHERIT", 5: "INHERIT" }
+    };
+    let modalDraftMode = "AUTO";
+
+    function getEffectiveCsConfig(nodeId) {
+      const ov = csConfig.nodeOverrides[nodeId] || "INHERIT";
+      if (ov === "MANUAL_HOLD") return { mode: "MANUAL_HOLD", holdSec: 0, holdMs: 0, leaseTtlSec: csConfig.leaseTtlSec, shortLabel: "Giữ tay" };
+      if (ov === "REAL_0") return { mode: "AUTO", holdSec: 0, holdMs: 180, leaseTtlSec: csConfig.leaseTtlSec, shortLabel: "0s (Thật)" };
+      if (ov === "HOLD_5") return { mode: "AUTO", holdSec: 5, holdMs: 5000, leaseTtlSec: csConfig.leaseTtlSec, shortLabel: "5.0s" };
+      if (csConfig.mode === "MANUAL_HOLD") {
+        return { mode: "MANUAL_HOLD", holdSec: 0, holdMs: 0, leaseTtlSec: csConfig.leaseTtlSec, shortLabel: "Giữ tay" };
+      }
+      const holdMs = csConfig.holdSec <= 0 ? 180 : Math.round(csConfig.holdSec * 1000);
+      return {
+        mode: "AUTO",
+        holdSec: csConfig.holdSec,
+        holdMs,
+        leaseTtlSec: csConfig.leaseTtlSec,
+        shortLabel: csConfig.holdSec <= 0 ? "0s (Thật)" : `${csConfig.holdSec.toFixed(1)}s`
+      };
+    }
+
+    function getCsHoldMs(nodeId = 1) { return getEffectiveCsConfig(nodeId).holdMs; }
+
+    function updateCsConfigBadges() {
+      const topBtn = document.getElementById("btn-cs-config");
+      const modeTxt = csConfig.mode === "MANUAL_HOLD" ? "Giữ tay" : (csConfig.holdSec <= 0 ? "0s Thật" : `${csConfig.holdSec.toFixed(1)}s`);
+      const leaseTxt = faultMode === "FD_LEASE" ? `Lease: ${csConfig.leaseTtlSec.toFixed(0)}s` : "No Lease";
+      if (topBtn) topBtn.textContent = `⚙️ CS: ${modeTxt} | ${leaseTxt}`;
+      const bBtn = document.getElementById("btn-b-cs-cfg");
+      if (bBtn) {
+        const eff = getEffectiveCsConfig(currentBookingNode);
+        bBtn.textContent = `⚙️ CS: ${eff.shortLabel}`;
+      }
+    }
+
+    function openCsModal() {
+      modalDraftMode = csConfig.mode;
+      document.getElementById("cfg-cs-hold").value = csConfig.holdSec;
+      document.getElementById("cfg-lease-ttl").value = csConfig.leaseTtlSec;
+      selectCsModalMode(modalDraftMode);
+      const ovWrap = document.getElementById("cfg-node-overrides");
+      ovWrap.innerHTML = [1,2,3,4,5].map(id => {
+        const cur = csConfig.nodeOverrides[id] || "INHERIT";
+        return `<div class="node-cfg-item">
+          <div class="mono" style="font-weight:800; font-size:10.5px; color:#cbd5e1;">Node ${id}</div>
+          <select class="select" id="cfg-ov-${id}">
+            <option value="INHERIT" ${cur === "INHERIT" ? "selected" : ""}>Theo cụm</option>
+            <option value="REAL_0" ${cur === "REAL_0" ? "selected" : ""}>0s (Thật)</option>
+            <option value="HOLD_5" ${cur === "HOLD_5" ? "selected" : ""}>5s Hold</option>
+            <option value="MANUAL_HOLD" ${cur === "MANUAL_HOLD" ? "selected" : ""}>✋ Giữ tay</option>
+          </select>
+        </div>`;
+      }).join("");
+      document.getElementById("cs-modal-backdrop").classList.add("open");
+    }
+
+    function closeCsModal() {
+      document.getElementById("cs-modal-backdrop").classList.remove("open");
+    }
+
+    function selectCsModalMode(m) {
+      modalDraftMode = m;
+      document.getElementById("cs-card-auto").classList.toggle("active", m === "AUTO");
+      document.getElementById("cs-card-manual").classList.toggle("active", m === "MANUAL_HOLD");
+      const holdGrp = document.getElementById("cfg-hold-group");
+      holdGrp.style.opacity = m === "MANUAL_HOLD" ? "0.45" : "1";
+    }
+
+    function setCsHoldPreset(sec) {
+      selectCsModalMode("AUTO");
+      document.getElementById("cfg-cs-hold").value = sec;
+    }
+
+    function setLeasePreset(sec) {
+      document.getElementById("cfg-lease-ttl").value = sec;
+    }
+
+    function applyCsConfig() {
+      const holdVal = Math.max(0, Math.min(60, parseFloat(document.getElementById("cfg-cs-hold").value) || 0));
+      const leaseVal = Math.max(2, Math.min(60, parseFloat(document.getElementById("cfg-lease-ttl").value) || 5));
+      csConfig.mode = modalDraftMode;
+      csConfig.holdSec = +holdVal.toFixed(1);
+      csConfig.leaseTtlSec = +leaseVal.toFixed(1);
+      const ovList = [];
+      for (let i = 1; i <= 5; i++) {
+        const sel = document.getElementById(`cfg-ov-${i}`);
+        csConfig.nodeOverrides[i] = sel ? sel.value : "INHERIT";
+        if (csConfig.nodeOverrides[i] !== "INHERIT") ovList.push(`N${i}=${csConfig.nodeOverrides[i]}`);
+      }
+      closeCsModal();
+      const desc = csConfig.mode === "MANUAL_HOLD"
+        ? `MANUAL_HOLD (Giữ tay) | Lease=${csConfig.leaseTtlSec}s`
+        : `AUTO (CS Hold=${csConfig.holdSec === 0 ? "0s tốc độ thật" : csConfig.holdSec + "s"}) | Lease=${csConfig.leaseTtlSec}s`;
+      addLog("DEMO_SESSION_RESET", `⚙️ Cập nhật nóng CS (POST /api/demo/cs-config): ${desc}${ovList.length ? " | Override: " + ovList.join(", ") : ""}`);
+      for (let i = 1; i <= 5; i++) {
+        const eff = getEffectiveCsConfig(i);
+        addNodeLog(i, "CS_CONFIG", `⚙️ Cấu hình CS: ${eff.mode} (${eff.shortLabel}), Lease=${eff.leaseTtlSec}s`);
+      }
+      renderAll();
+    }
+
+    function createSeatsMap() {
+      const seats = {};
+      for (const r of ROWS) for (const c of COLS) {
+        const label = r + String(c).padStart(2, "0");
+        seats[label] = { label, dbStatus: "AVAILABLE", ticket: null, heldBy: null, heldCrashed: false, wantedBy: [] };
+      }
+      return seats;
+    }
+
+    function createInitialState(runNum) {
+      const showtimeSeats = {
+        "101": createSeatsMap(),
+        "102": createSeatsMap(),
+        "103": createSeatsMap()
+      };
+      // Seed 2 demo tickets on showtime 101
+      showtimeSeats["101"]["B03"].dbStatus = "SOLD";
+      showtimeSeats["101"]["B03"].ticket = { id: "TK-9012", nodeId: 2, customer: "Guest N2" };
+      showtimeSeats["101"]["C06"].dbStatus = "SOLD";
+      showtimeSeats["101"]["C06"].ticket = { id: "TK-9015", nodeId: 4, customer: "Guest N4" };
+
+      const nodes = {};
+      for (let i = 1; i <= 5; i++) {
+        nodes[i] = {
+          id: i, ip: `192.168.1.10${i}`, online: true,
+          activeFault: "NONE", fdStatus: "ALIVE", isSynced: true, storageOk: true, rttMs: 2 + i,
+          epoch: 1, clock: 0, raState: "RELEASED", activeSeat: null, requestTs: null,
+          replies: [], expectedReplies: 4, deferred: [], jobStatus: "IDLE", lastResult: null,
+          leaseRemaining: 0,
+          logs: [{ mono: "0.00s", clk: 0, kind: "RESET_OK", text: `Nhận DEMO_RESET (${faultMode}, Ep 1, clk=0, cần 4/4 REPLY). Storage → :8090.` }]
+        };
+      }
+      return {
+        runId: `demo-00${runNum}`, runNum, epoch: 1, activeMembers: [1, 2, 3, 4, 5],
+        partitioned: false, ingestEnabled: true,
+        reqCount: 0, repCount: 0, retryCount: 0,
+        fencingToken: 0, leaseRemaining: 0, leaseHolder: null,
+        successCount: 2, rejectCount: 0, mutexStatus: "PASS ✓",
+        activeFocusSeat: "A05", packets: [], logs: [], nodes, showtimeSeats
+      };
+    }
+
+    function currentSeats() { return state.showtimeSeats[currentShowtime]; }
+    function clearTimers() {
+      for (const t of activeTimers) clearTimeout(t);
+      activeTimers = [];
+      for (const k of Object.keys(activeCsSessions)) {
+        const s = activeCsSessions[k];
+        if (s.timerId) clearTimeout(s.timerId);
+        if (s.leaseTimerId) clearInterval(s.leaseTimerId);
+      }
+      activeCsSessions = {};
+      if (leaseInterval) { clearInterval(leaseInterval); leaseInterval = null; }
+      if (pktRafId) { cancelAnimationFrame(pktRafId); pktRafId = null; }
+    }
+    function schedule(fn, ms) { activeTimers.push(setTimeout(fn, ms)); }
+
+    function canCommunicate(a, b) {
+      if (a === b) return true;
+      if (!state.nodes[a].online || !state.nodes[b].online) return false;
+      if (state.partitioned) return (a <= 3 && b <= 3) || (a >= 4 && b >= 4);
+      return true;
+    }
+
+    function classifyLog(kind) {
+      if (["BOOKING_SUCCESS","BOOKING_REJECTED","STORAGE_WRITE","FENCING_REJECTED","SANDBOX"].includes(kind)) return "DB";
+      if (["PEER_SUSPECTED","EPOCH_CHANGED","LEASE_EXPIRED","NODE_JOINING","NODE_REJOINED","REJOIN_REQUIRED","PARTITION","FAULT_INJECTED","DEMO_SESSION_RESET"].includes(kind)) return "FD";
+      return "RA";
+    }
+
+    function elapsedStr() {
+      const sec = Math.max(0, (performance.now() - sessionStartMs) / 1000);
+      return `+${sec.toFixed(1)}s`;
+    }
+
+    function inferActor(kind, text) {
+      if (kind === "DEMO_SESSION_RESET" || kind === "HEARTBEAT") return "L6→ALL";
+      if (kind === "SANDBOX") return "5N→PG";
+      const pair = text.match(/N([1-5])\s*(?:→|->)\s*N([1-5])/);
+      if (pair) return `N${pair[1]}→N${pair[2]}`;
+      const single = text.match(/N([1-5])/);
+      if (single) {
+        if (kind === "BOOKING_SUCCESS" || kind === "BOOKING_REJECTED") return `N${single[1]}→PG`;
+        if (kind === "REQUEST_CREATED") return `N${single[1]}→ALL`;
+        if (kind === "NODE_JOINING") return `N${single[1]}→ALL`;
+        return `N${single[1]}`;
+      }
+      if (kind === "EPOCH_CHANGED" || kind === "PARTITION") return "CLUSTER";
+      return "SYSTEM";
+    }
+
+    function inferClockLabel(text) {
+      const m = text.match(/N([1-5])/);
+      if (m && state && state.nodes[+m[1]]) return `E${state.epoch}·C${state.nodes[+m[1]].clock}`;
+      return `E${state ? state.epoch : 1}·—`;
+    }
+
+    function addLog(kind, text) {
+      if (!state.ingestEnabled && !["BOOKING_SUCCESS","BOOKING_REJECTED","DEMO_SESSION_RESET","SANDBOX"].includes(kind)) {
+        state.mutexStatus = "INCONCLUSIVE";
+        return;
+      }
+      state.logs.unshift({
+        seq: state.logs.length + 1,
+        mono: elapsedStr(),
+        actor: inferActor(kind, text),
+        epClk: inferClockLabel(text),
+        kind,
+        cat: classifyLog(kind),
+        text
+      });
+      if (state.logs.length > 80) state.logs.pop();
+    }
+
+    function addNodeLog(nodeId, kind, text) {
+      const n = state.nodes[nodeId];
+      if (!n) return;
+      n.logs.unshift({ mono: elapsedStr(), clk: n.clock, kind, text });
+      if (n.logs.length > 50) n.logs.pop();
+    }
+
+    function setLogNodeFilter(val) {
+      logNodeFilter = val;
+      renderMonitorView();
+    }
+
+    function logBadgeStyle(kind) {
+      if (kind.includes("REQ") || kind.includes("RETRY") || kind === "JOIN_SENT")
+        return "background:rgba(56,189,248,0.16); color:#7dd3fc; border-color:rgba(56,189,248,0.4);";
+      if (kind.includes("REPLY") || kind === "JOIN_ACK")
+        return "background:rgba(192,132,252,0.18); color:#e9d5ff; border-color:rgba(192,132,252,0.45);";
+      if (["ENTER_CS","BOOKING_SUCCESS","SUCCESS","RECOVERY","EPOCH_CHANGED","EPOCH_CHG","NODE_REJOINED","SYNCED","DEMO_SESSION_RESET","RESET_OK","RECOVERED","UNBLOCKED","CS_CONFIG"].includes(kind))
+        return "background:rgba(34,197,94,0.18); color:#86efac; border-color:rgba(34,197,94,0.45);";
+      if (["PEER_SUSPECTED","FD_SUSPECT","LEASE_EXPIRED","LEASE_EXP","WAIT_LEASE","DEFER","WAITING","PACKET_LOSS","PARTITION","NODE_JOINING","TELEMETRY_DROPPED","FAULT_LAG","MANUAL_CS"].includes(kind))
+        return "background:rgba(245,158,11,0.18); color:#fcd34d; border-color:rgba(245,158,11,0.45);";
+      if (["FAULT_INJECTED","FAULT_DEAD","NODE_CRASH","DEADLOCK","WAIT_TIMEOUT","BLOCKED","PART_BLOCK","PEER_DOWN","BOOKING_REJECTED","SEAT_TAKEN","FENCING_REJECTED","REJOIN_REQUIRED","SANDBOX"].includes(kind))
+        return "background:rgba(239,68,68,0.2); color:#fca5a5; border-color:rgba(239,68,68,0.48);";
+      return "background:rgba(100,116,139,0.2); color:#cbd5e1; border-color:rgba(100,116,139,0.4);";
+    }
+
+    let pktRafId = null;
+
+    function computeArrowSegment(fromId, toTarget) {
+      const a = NODE_POS[fromId];
+      if (!a) return null;
+      if (toTarget === "STORAGE") {
+        // Exact left-border target on Storage Gateway box (never overlaps node circle or box)
+        const tx = STORAGE_BOX.x - 3;
+        const ty = Math.max(STORAGE_BOX.y + 8, Math.min(STORAGE_BOX.y + STORAGE_BOX.h - 8, a.y));
+        const dx = tx - a.x, dy = ty - a.y;
+        const dist = Math.hypot(dx, dy) || 1;
+        const ux = dx / dist, uy = dy / dist;
+        return {
+          x1: a.x + ux * (NODE_RADIUS + 2),
+          y1: a.y + uy * (NODE_RADIUS + 2),
+          x2: tx,
+          y2: ty
+        };
+      }
+      const b = NODE_POS[toTarget];
+      if (!b) return null;
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const ux = dx / dist, uy = dy / dist;
+      // Right-hand lane normal so A->B and B->A run cleanly in parallel without overlapping!
+      const nx = -uy, ny = ux;
+      const lane = 4.2;
+      return {
+        x1: a.x + ux * (NODE_RADIUS + 2) + nx * lane,
+        y1: a.y + uy * (NODE_RADIUS + 2) + ny * lane,
+        x2: b.x - ux * (NODE_RADIUS + 4) + nx * lane,
+        y2: b.y - uy * (NODE_RADIUS + 4) + ny * lane
+      };
+    }
+
+    function flashPacket(from, to, type, label = "") {
+      const seg = computeArrowSegment(from, to);
+      if (!seg) return;
+      const pid = Math.random().toString(36).slice(2);
+      const duration = type === "DB" ? 560 : 620;
+      state.packets.push({
+        id: pid, from, to, type, label,
+        x1: seg.x1, y1: seg.y1, x2: seg.x2, y2: seg.y2,
+        start: performance.now(), duration
+      });
+      ensurePacketLoop();
+    }
+
+    function ensurePacketLoop() {
+      if (pktRafId) return;
+      function tick(now) {
+        if (!state) { pktRafId = null; return; }
+        state.packets = state.packets.filter(p => (now - p.start) < p.duration);
+        renderPacketsLayer(now);
+        if (state.packets.length > 0) {
+          pktRafId = requestAnimationFrame(tick);
+        } else {
+          pktRafId = null;
+        }
+      }
+      pktRafId = requestAnimationFrame(tick);
+    }
+
+    function renderPacketsLayer(now = performance.now()) {
+      const pktsEl = document.getElementById("topo-packets");
+      if (!pktsEl || !state) return;
+      let pktsHtml = "";
+      for (const p of state.packets) {
+        const tRaw = Math.max(0, Math.min(1, (now - p.start) / p.duration));
+        // Smooth ease-out flight
+        const t = 1 - Math.pow(1 - tRaw, 2);
+        const cx = p.x1 + (p.x2 - p.x1) * t;
+        const cy = p.y1 + (p.y2 - p.y1) * t;
+        const col = p.type === "DB" ? "#22c55e" : (p.type === "JOIN" ? "#818cf8" : (p.type === "REQUEST" ? "#38bdf8" : "#c084fc"));
+        const mk = p.type === "DB" ? "url(#arrow-db)" : (p.type === "JOIN" ? "url(#arrow-join)" : (p.type === "REQUEST" ? "url(#arrow-req)" : "url(#arrow-rep)"));
+        // Exact aligned directional vector from perimeter A to perimeter B + animated glowing orb!
+        pktsHtml += `<line x1="${p.x1.toFixed(1)}" y1="${p.y1.toFixed(1)}" x2="${p.x2.toFixed(1)}" y2="${p.y2.toFixed(1)}" stroke="${col}" stroke-opacity="0.45" stroke-width="1.6" marker-end="${mk}" />`;
+        pktsHtml += `<line x1="${p.x1.toFixed(1)}" y1="${p.y1.toFixed(1)}" x2="${cx.toFixed(1)}" y2="${cy.toFixed(1)}" stroke="${col}" stroke-width="2.4" stroke-linecap="round" />`;
+        pktsHtml += `<circle cx="${cx.toFixed(1)}" cy="${cy.toFixed(1)}" r="3.6" fill="#fff" stroke="${col}" stroke-width="2" filter="url(#glow-pkt)" />`;
+      }
+      pktsEl.innerHTML = pktsHtml;
+    }
+
+    function changeShowtime(stId) {
+      currentShowtime = stId;
+      document.getElementById("monitor-showtime-select").value = stId;
+      for (const k of ["101", "102", "103"]) {
+        document.getElementById(`mv-${k}`).classList.toggle("active", k === stId);
+      }
+      renderAll();
+    }
+
+    function setLogFilter(f) {
+      logFilter = f;
+      for (const k of ["ALL", "RA", "FD", "DB"]) document.getElementById(`flt-${k}`).classList.toggle("active", k === f);
+      renderMonitorView();
+    }
+
+    function toggleTelemetryIngest() {
+      state.ingestEnabled = !state.ingestEnabled;
+      const btn = document.getElementById("btn-ingest-toggle");
+      btn.textContent = state.ingestEnabled ? "Log: ON" : "Log: OFF (TC11)";
+      btn.className = state.ingestEnabled ? "btn" : "btn warn-on";
+      if (!state.ingestEnabled) {
+        state.mutexStatus = "INCONCLUSIVE";
+        state.logs.unshift({ seq: state.logs.length + 1, kind: "TELEMETRY_DROPPED", cat: "FD", text: "TC11: Tắt nhận log /internal/events — Storage API vẫn chạy bình thường, DAG chuyển INCONCLUSIVE!" });
+      } else {
+        state.mutexStatus = "PASS ✓";
+        addLog("HEARTBEAT", "Đã bật lại luồng nhận telemetry /internal/events.");
+      }
+      renderAll();
+    }
+
+    function toggleFaultMode() {
+      faultMode = faultMode === "FD_LEASE" ? "STRICT_RA" : "FD_LEASE";
+      const btn = document.getElementById("btn-fault-mode");
+      if (faultMode === "FD_LEASE") {
+        btn.textContent = "🛡️ Bản Nâng cao (FD + Lease)";
+        btn.className = "btn mode-fd";
+      } else {
+        btn.textContent = "🔒 Bản Tiêu chuẩn (STRICT_RA)";
+        btn.className = "btn mode-strict";
+      }
+      monitorResetCluster();
+    }
+
+    function monitorResetCluster() {
+      clearTimers();
+      sessionStartMs = performance.now();
+      state = createInitialState(state ? state.runNum + 1 : 1);
+      const btnIng = document.getElementById("btn-ingest-toggle");
+      btnIng.textContent = "Log: ON"; btnIng.className = "btn";
+      document.getElementById("sandbox-result-pill").textContent = "Chưa chạy";
+      addLog("DEMO_SESSION_RESET", `Laptop 6 phát /internal/demo/reset + TRUNCATE PG 127.0.0.1 (< 50ms) → 5 Node sạch về ${state.runId} (mode=${faultMode}, Ep 1, clk=0).`);
+      renderAll();
+    }
+
+    function switchView(name) {
+      for (const v of ["monitor", "booking", "overview"]) {
+        document.getElementById(`view-${v}`).classList.toggle("active", v === name);
+        document.getElementById(`tab-${v}`).classList.toggle("active", v === name);
+      }
+      renderAll();
+    }
+
+    function selectBookingNode(nodeId) {
+      currentBookingNode = nodeId;
+      for (let i = 1; i <= 5; i++) document.getElementById(`pick-n${i}`).classList.toggle("active", i === nodeId);
+      document.getElementById("b-customer-name").value = `Guest N${nodeId}`;
+      renderBookingView();
+    }
+
+    function startLeaseCountdown(nodeId, seconds, onExpired) {
+      if (leaseInterval) clearInterval(leaseInterval);
+      state.leaseHolder = nodeId;
+      state.leaseRemaining = seconds;
+      if (state.nodes[nodeId]) state.nodes[nodeId].leaseRemaining = seconds;
+      renderAll();
+      leaseInterval = setInterval(() => {
+        state.leaseRemaining = Math.max(0, +(state.leaseRemaining - 0.5).toFixed(1));
+        if (state.nodes[nodeId]) state.nodes[nodeId].leaseRemaining = state.leaseRemaining;
+        renderAll();
+        if (state.leaseRemaining <= 0) {
+          clearInterval(leaseInterval);
+          leaseInterval = null;
+          if (onExpired) onExpired();
+        }
+      }, 500);
+    }
+
+    function advanceEpoch(newMembers, reason, excludedIds) {
+      state.epoch += 1;
+      state.activeMembers = [...newMembers];
+      for (const id of newMembers) {
+        const n = state.nodes[id];
+        n.epoch = state.epoch;
+        n.expectedReplies = newMembers.length - 1;
+        n.replies = n.replies.filter(r => newMembers.includes(r));
+        addNodeLog(id, "EPOCH_CHG", `Đa số (${newMembers.length}/5 ≥ 3) tăng Epoch ${state.epoch} → mẫu số REPLY đổi thành ${n.expectedReplies}/${n.expectedReplies}!`);
+      }
+      if (excludedIds) for (const ex of excludedIds) if (state.nodes[ex]) state.nodes[ex].fdStatus = state.nodes[ex].online ? "PARTITIONED" : "EXCLUDED";
+      addLog("EPOCH_CHANGED", `Đồng thuận đa số (${newMembers.length}/5 ≥ 3) → Epoch ${state.epoch}: ${reason}`);
+      renderAll();
+
+      const seats = currentSeats();
+      for (const id of newMembers) {
+        const n = state.nodes[id];
+        if ((n.jobStatus === "BLOCKED" || n.jobStatus === "WAITING") && n.activeSeat) {
+          const neededPeers = newMembers.filter(p => p !== id);
+          if (neededPeers.every(p => n.replies.includes(p)) && !seats[n.activeSeat].heldBy) {
+            addNodeLog(id, "UNBLOCKED", `Đủ ${n.replies.length}/${n.expectedReplies} REPLY trong Epoch ${state.epoch} → Vào CS!`);
+            enterAndCommit(id, n.activeSeat, null);
+            break;
+          }
+        }
+      }
+    }
+
+    // ================= SANDBOX PROOF (TC17 vs TC18) =================
+    function runSandboxDemo(raOn) {
+      const pill = document.getElementById("sandbox-result-pill");
+      const desc = document.getElementById("sandbox-desc");
+      if (!raOn) {
+        [1,2,3,4,5].forEach((id, i) => schedule(() => flashPacket(id, "STORAGE", "DB"), i * 70));
+        pill.textContent = "TC17: 5/5 TRÙNG!";
+        pill.style.color = "#fca5a5";
+        desc.innerHTML = `<span style="color:#fca5a5"><b>TC17 (Tắt RA):</b> 5 Node gọi song song <code>/internal/storage/sandbox-book</code> → <b>5 lượt ghi trùng (Double Booking)</b>! Bằng chứng Laptop 6 không khóa CS!</span>`;
+        addLog("SANDBOX", "⚡ TC17 (RA OFF): 5 máy ghi song song vào /internal/storage/sandbox-book → 5/5 SUCCESS trùng ghế (0 msg RA) → Laptop 6 KHÔNG làm coordinator!");
+      } else {
+        pill.textContent = "TC18: 1/5 AN TOÀN ✓";
+        pill.style.color = "#86efac";
+        desc.innerHTML = `<span style="color:#86efac"><b>TC18 (Bật RA):</b> 5 Node tự thương lượng 40 gói RA ngang hàng rồi mới gọi Storage → <b>đúng 1/5 thành công, 0 chồng lấn</b>!</span>`;
+        addLog("SANDBOX", "🛡️ TC18 (RA ON): 5 máy chạy 40 gói RA trước khi gọi Storage API → đúng 1/5 SUCCESS, 0 chồng lấn!");
+        simFiveContention(false);
+      }
+      renderAll();
+    }
+
+    // ================= LOCAL FAULT CONTROLS =================
+    function triggerNodeFault(nodeId, faultType) {
+      const n = state.nodes[nodeId];
+      if (!n) return;
+      const seats = currentSeats();
+
+      if (faultType === "DEAD") {
+        if (n.activeFault === "DEAD") return;
+        const prevState = n.raState, prevSeat = n.activeSeat;
+        n.activeFault = "DEAD"; n.online = false; n.isSynced = false; n.fdStatus = "NO_HB"; n.deferred = [];
+        addLog("FAULT_INJECTED", `💀 Laptop ${nodeId} tự bật DEAD khi đang ${prevState}${prevSeat ? " (" + prevSeat + ")" : ""}! Ngừng RA & Heartbeat, mất RAM deferred_queue.`);
+        addNodeLog(nodeId, "FAULT_DEAD", `💀 Tự bật DEAD khi đang ${prevState} (mất deferred_queue RAM).`);
+        const livePeers = state.activeMembers.filter(id => id !== nodeId && state.nodes[id].online);
+
+        if (prevState === "HELD" && prevSeat) {
+          if (activeCsSessions[nodeId]) {
+            const s = activeCsSessions[nodeId];
+            s.released = true;
+            if (s.timerId) clearTimeout(s.timerId);
+            if (s.leaseTimerId) clearInterval(s.leaseTimerId);
+            delete activeCsSessions[nodeId];
+          }
+          seats[prevSeat].heldCrashed = true;
+          renderAll();
+          if (faultMode === "STRICT_RA") {
+            addLog("DEADLOCK", `STRICT_RA (Kịch bản B): N${nodeId} sập khi HELD ${prevSeat} → CS không bao giờ giải phóng!`);
+            livePeers.forEach(p => addNodeLog(p, "DEADLOCK", `✖ STRICT_RA: N${nodeId} sập khi HELD! Dùng Reset cụm trên Laptop 6.`));
+          } else {
+            const remainLease = Math.max(1.5, +(n.leaseRemaining || csConfig.leaseTtlSec).toFixed(1));
+            addLog("PEER_SUSPECTED", `FD_LEASE (Kịch bản B): Phát hiện N${nodeId} sập khi HELD → Chờ hết CS Lease TTL (${remainLease}s) để tránh Split-Brain!`);
+            livePeers.forEach(p => addNodeLog(p, "WAIT_LEASE", `⏳ Chờ hết CS Lease (${remainLease}s) của N${nodeId} + PG 127.0.0.1 tự rollback tx treo…`));
+            startLeaseCountdown(nodeId, remainLease, () => {
+              if (n.online) return;
+              addLog("LEASE_EXPIRED", `⏱️ CS Lease của N${nodeId} hết hạn! PG 127.0.0.1 tự ROLLBACK tx treo.`);
+              seats[prevSeat].heldBy = null; seats[prevSeat].heldCrashed = false; n.raState = "RELEASED";
+              const stillLive = state.activeMembers.filter(id => id !== nodeId && state.nodes[id].online);
+              if (stillLive.length >= 3) advanceEpoch(stillLive, `Thu hồi CS sau Lease TTL, loại N${nodeId}`, [nodeId]);
+              else addLog("DEADLOCK", `Chỉ còn ${stillLive.length}/5 máy sống (< 3 đa số) → Cụm tự khóa giữ Safety!`);
+            });
+          }
+        } else {
+          if (prevSeat) seats[prevSeat].wantedBy = seats[prevSeat].wantedBy.filter(w => w.nodeId !== nodeId);
+          n.raState = "RELEASED";
+          renderAll();
+          if (faultMode === "STRICT_RA") {
+            addLog("WAIT_TIMEOUT", `STRICT_RA: N${nodeId} đã DEAD → yêu cầu mới kẹt cứng ở 3/4 REPLY!`);
+            livePeers.forEach(p => addNodeLog(p, "PEER_DOWN", `N${nodeId} mất kết nối — STRICT_RA vẫn đòi đủ 4/4 REPLY.`));
+          } else {
+            schedule(() => {
+              if (n.online) return;
+              n.fdStatus = "SUSPECTED";
+              addLog("PEER_SUSPECTED", `Heartbeat N${nodeId} quá T_suspect=3s → đánh dấu SUSPECTED_DEAD!`);
+              livePeers.forEach(p => addNodeLog(p, "FD_SUSPECT", `Heartbeat N${nodeId} quá 3s → đề xuất Epoch loại N${nodeId}.`));
+              renderAll();
+            }, 1250);
+            schedule(() => {
+              if (n.online) return;
+              const stillLive = state.activeMembers.filter(id => id !== nodeId && state.nodes[id].online);
+              if (stillLive.length >= 3) advanceEpoch(stillLive, `Loại N${nodeId} (sập khi ${prevState})`, [nodeId]);
+              else addLog("DEADLOCK", `Chỉ còn ${stillLive.length}/5 máy sống (< 3 đa số) → Khóa an toàn!`);
+            }, 2400);
+          }
+        }
+        renderAll();
+        return;
+      }
+
+      if (faultType === "LAG_TIMEOUT") {
+        n.activeFault = "LAG_TIMEOUT"; n.rttMs = 3800;
+        addLog("FAULT_INJECTED", `🐢 Laptop ${nodeId} bật Lag/Timeout (trễ 4s & drop 30% gói) — kích hoạt Outbox Retry + DecisionCache!`);
+        addNodeLog(nodeId, "FAULT_LAG", `🐢 Bật Lag/Timeout (drop 30%, delay 4s).`);
+        renderAll();
+        return;
+      }
+
+      if (faultType === "PARTITION") {
+        state.partitioned = true;
+        for (const id of [1,2,3,4,5]) if (state.nodes[id].online) state.nodes[id].activeFault = "PARTITION";
+        addLog("PARTITION", `✂️ Tách mạng Partition: Cụm A {N1,N2,N3} vs Cụm B {N4,N5}!`);
+        for (const id of [1,2,3,4,5]) addNodeLog(id, "PARTITION", `✂️ Mạng bị chia cắt {N1,N2,N3} vs {N4,N5}!`);
+        renderAll();
+        if (faultMode === "FD_LEASE") {
+          schedule(() => {
+            if (!state.partitioned) return;
+            for (const mId of [4, 5]) {
+              state.nodes[mId].fdStatus = "PARTITIONED"; state.nodes[mId].jobStatus = "PARTITION_BLOCKED";
+              addNodeLog(mId, "PART_BLOCK", `🛡️ Cụm thiểu số (2/5 < 3) → TỰ KHÓA PARTITION_BLOCKED chống Split-Brain!`);
+            }
+            const majLive = [1, 2, 3].filter(id => state.nodes[id].online);
+            if (majLive.length >= 3) advanceEpoch(majLive, "Partition 3–2: Đa số {N1,N2,N3} tiếp tục, {N4,N5} tự khóa", [4, 5]);
+          }, 1400);
+        } else {
+          addLog("DEADLOCK", `STRICT_RA: Phân mảnh 3–2 → Cả 2 cụm đóng băng (ưu tiên CP)!`);
+        }
+        renderAll();
+      }
+    }
+
+    function recoverAndRejoinNode(nodeId) {
+      const n = state.nodes[nodeId];
+      if (!n) return;
+      if (state.partitioned) {
+        state.partitioned = false;
+        for (const id of [1,2,3,4,5]) {
+          if (state.nodes[id].activeFault === "PARTITION") state.nodes[id].activeFault = "NONE";
+          if (state.nodes[id].jobStatus === "PARTITION_BLOCKED") state.nodes[id].jobStatus = "IDLE";
+        }
+        addLog("NODE_JOINING", `🔗 Nối lại mạng sau Partition! Cụm {N4,N5} chạy Dynamic Re-join 4 bước.`);
+        if (faultMode === "FD_LEASE") runDynamicRejoin([4, 5].filter(id => state.nodes[id].online && !state.activeMembers.includes(id)));
+        else addLog("RECOVERY", `STRICT_RA: Mạng nối lại (không mất RAM) → tiếp tục retry.`);
+        renderAll();
+        return;
+      }
+      if (n.activeFault === "LAG_TIMEOUT") {
+        n.activeFault = "NONE"; n.rttMs = 2 + nodeId;
+        addLog("RECOVERY", `✅ Laptop ${nodeId} đã tắt Lag/Timeout.`);
+        addNodeLog(nodeId, "RECOVERED", `✅ Đã tắt Lag/Timeout.`);
+        renderAll();
+        return;
+      }
+      if (n.activeFault === "DEAD" || !n.online) {
+        if (faultMode === "STRICT_RA") {
+          addLog("REJOIN_REQUIRED", `⛔ STRICT_RA: Cấm N${nodeId} mất RAM tự tái gia nhập! Hãy bấm "🔄 Reset cụm" trên Laptop 6.`);
+          addNodeLog(nodeId, "BLOCKED", `⛔ 409 REJOIN_NOT_ALLOWED_IN_STRICT_RA — Đổi sang FD + Lease hoặc Reset cụm!`);
+          renderAll();
+          return;
+        }
+        runDynamicRejoin([nodeId]);
+      }
+    }
+
+    function runDynamicRejoin(rejoinIds) {
+      if (!rejoinIds.length) return;
+      const aliveBefore = [...state.activeMembers].filter(id => state.nodes[id].online && !rejoinIds.includes(id));
+
+      for (const k of rejoinIds) {
+        const nk = state.nodes[k];
+        nk.online = true; nk.activeFault = "NONE"; nk.raState = "RELEASED"; nk.deferred = [];
+        nk.isSynced = false; nk.fdStatus = "SYNCING"; nk.jobStatus = "SYNCING"; nk.clock = 0;
+        addLog("NODE_JOINING", `🔄 Bước 1 (JOIN): N${k} hồi sinh (is_synced=false, RELEASED) → phát JOIN(${k}) tới [${aliveBefore.map(x => "N" + x).join(",")}]!`);
+        addNodeLog(k, "JOIN_SENT", `Bước 1: is_synced=false → gửi JOIN(${k}) tới các peer sống.`);
+        aliveBefore.forEach(p => flashPacket(k, p, "JOIN"));
+      }
+      renderAll();
+
+      schedule(() => {
+        state.epoch += 1;
+        const merged = Array.from(new Set([...aliveBefore, ...rejoinIds])).sort((a, b) => a - b);
+        state.activeMembers = merged;
+        let maxClock = 0;
+        for (const i of aliveBefore) {
+          const ni = state.nodes[i];
+          ni.epoch = state.epoch; ni.expectedReplies = merged.length - 1;
+          maxClock = Math.max(maxClock, ni.clock);
+          addNodeLog(i, "JOIN_ACK", `Bước 2: Nhận JOIN → Epoch ${state.epoch}, mẫu số REPLY nhảy lại ${ni.expectedReplies}/${ni.expectedReplies}!`);
+          for (const k of rejoinIds) {
+            flashPacket(i, k, "REPLY");
+            if (ni.raState === "WANTED" && ni.activeSeat) {
+              state.reqCount += 1; flashPacket(i, k, "REQUEST");
+              addNodeLog(i, "SEND_REQ", `Bước 2: Đang WANTED (${ni.activeSeat}, ts=${ni.requestTs}) → gửi bù REQUEST cho N${k}!`);
+              addLog("REQUEST_SENT", `Bước 2: N${i} đang WANTED → gửi bù REQUEST(${ni.requestTs},${i}) cho N${k}.`);
+            }
+          }
+        }
+        addLog("EPOCH_CHANGED", `Bước 2 (JOIN_ACK): Thêm [${rejoinIds.map(x => "N" + x).join(",")}] → Epoch ${state.epoch}, mẫu số REPLY đổi lại ${merged.length - 1}/${merged.length - 1}!`);
+        renderAll();
+
+        schedule(() => {
+          for (const k of rejoinIds) {
+            const nk = state.nodes[k];
+            nk.clock = Math.max(nk.clock, maxClock) + 1; nk.epoch = state.epoch;
+            nk.expectedReplies = merged.length - 1; nk.isSynced = true; nk.fdStatus = "ALIVE"; nk.jobStatus = "IDLE";
+            addLog("NODE_REJOINED", `✅ Bước 3–4 (SYNCED): N${k} nhận đủ ${aliveBefore.length} JOIN_ACK → C${k}=max(0,${maxClock})+1=${nk.clock}, bật is_synced=true!`);
+            addNodeLog(k, "SYNCED", `✅ Bước 3–4: Clock=${nk.clock}, Epoch=${nk.epoch}, cần ${nk.expectedReplies} REPLY → is_synced=true!`);
+            for (const i of aliveBefore) {
+              const ni = state.nodes[i];
+              if (ni.raState === "WANTED" && !ni.replies.includes(k)) {
+                ni.replies.push(k); state.repCount += 1; flashPacket(k, i, "REPLY");
+                addNodeLog(k, "SEND_REPLY", `→ Trả REPLY cho REQUEST bù của N${i}.`);
+                addNodeLog(i, "RECV_REPLY", `← Nhận REPLY từ N${k} vừa tái gia nhập (${ni.replies.length}/${ni.expectedReplies})!`);
+              }
+            }
+          }
+          renderAll();
+        }, 1100);
+      }, 1100);
+    }
+
+    // ================= CORE RA + STORAGE GATEWAY BOOKING =================
+    function handleCsLeaseExpired(nodeId) {
+      const sess = activeCsSessions[nodeId];
+      if (!sess || sess.released) return;
+      sess.released = true;
+      if (sess.timerId) clearTimeout(sess.timerId);
+      if (sess.leaseTimerId) clearInterval(sess.leaseTimerId);
+      delete activeCsSessions[nodeId];
+
+      const n = state.nodes[nodeId];
+      const seat = currentSeats()[sess.seatLabel];
+      if (!n || !seat) return;
+
+      n.leaseRemaining = 0;
+      if (state.leaseHolder === nodeId) { state.leaseHolder = null; state.leaseRemaining = 0; }
+      seat.heldBy = null; seat.heldCrashed = false;
+      n.raState = "RELEASED";
+      n.jobStatus = "FAILED";
+      n.lastResult = null;
+      addLog("LEASE_EXPIRED", `⏱️ LEASE_EXPIRED! N${nodeId} giữ CS (${sess.seatLabel}) vượt quá T_lease=${csConfig.leaseTtlSec}s → hủy ghi PG (Fencing Token chặn zombie write) & xả deferred REPLY!`);
+      addNodeLog(nodeId, "LEASE_EXP", `⏱️ Hết CS Lease (${csConfig.leaseTtlSec}s) → dừng ghi DB & trả quyền CS an toàn.`);
+
+      const deferredList = [...n.deferred].filter(d => state.activeMembers.includes(d) && state.nodes[d].online);
+      n.deferred = [];
+      for (const targetId of deferredList) {
+        state.repCount += 1; flashPacket(nodeId, targetId, "REPLY");
+        const tgt = state.nodes[targetId];
+        tgt.clock = Math.max(tgt.clock, n.clock) + 1;
+        if (!tgt.replies.includes(nodeId)) tgt.replies.push(nodeId);
+        addNodeLog(targetId, "RECV_REPLY", `← Nhận REPLY sau khi N${nodeId} hết Lease (${tgt.replies.length}/${tgt.expectedReplies})`);
+        if (!sess.onDone && tgt.raState === "WANTED" && tgt.replies.length >= tgt.expectedReplies && !seat.heldBy) {
+          schedule(() => enterAndCommit(targetId, sess.seatLabel, null), 450);
+        }
+      }
+      renderAll();
+      if (sess.onDone) sess.onDone();
+    }
+
+    function commitAndExitCs(nodeId) {
+      const sess = activeCsSessions[nodeId];
+      if (!sess || sess.released) return;
+      const n = state.nodes[nodeId];
+      if (!n || !n.online || n.activeFault === "DEAD") return;
+      sess.released = true;
+      if (sess.timerId) clearTimeout(sess.timerId);
+      if (sess.leaseTimerId) clearInterval(sess.leaseTimerId);
+      delete activeCsSessions[nodeId];
+
+      const seatLabel = sess.seatLabel;
+      const seat = currentSeats()[seatLabel];
+      if (seat.dbStatus === "AVAILABLE") {
+        seat.dbStatus = "SOLD";
+        const tkId = "TK-" + (4000 + Math.floor(Math.random() * 5000));
+        seat.ticket = { id: tkId, nodeId, customer: `Guest N${nodeId}` };
+        state.successCount += 1; n.jobStatus = "SUCCESS";
+        n.lastResult = { status: "SUCCESS", ticketId: tkId, seat: seatLabel };
+        addLog("BOOKING_SUCCESS", `Storage API COMMIT ${tkId} (${seatLabel}) vào PG 127.0.0.1 cho N${nodeId} (Fence #${state.fencingToken}) → đẩy WS Live Seat Map!`);
+        addNodeLog(nodeId, "SUCCESS", `Storage :8090 COMMIT vé ${tkId} (${seatLabel}) OK (Fence #${state.fencingToken})`);
+      } else {
+        state.rejectCount += 1; n.jobStatus = "SEAT_TAKEN";
+        n.lastResult = { status: "SEAT_TAKEN", seat: seatLabel, owner: seat.ticket?.nodeId };
+        addLog("BOOKING_REJECTED", `Storage API đọc lại PG thấy ${seatLabel} đã bán → trả SEAT_TAKEN cho N${nodeId}`);
+        addNodeLog(nodeId, "SEAT_TAKEN", `Storage báo ${seatLabel} đã bán cho N${seat.ticket?.nodeId}`);
+      }
+
+      seat.heldBy = null; n.raState = "RELEASED";
+      n.leaseRemaining = 0;
+      if (state.leaseHolder === nodeId) { state.leaseHolder = null; state.leaseRemaining = 0; }
+      const deferredList = [...n.deferred].filter(d => state.activeMembers.includes(d) && state.nodes[d].online);
+      n.deferred = [];
+      addLog("EXIT_CS", `N${nodeId} thoát CS (${seatLabel})${deferredList.length ? ` → xả deferred REPLY: ${deferredList.map(d => "N" + d).join(",")}` : ""}`);
+      addNodeLog(nodeId, "EXIT_CS", `Thoát CS (${seatLabel})${deferredList.length ? ` → gửi deferred REPLY tới ${deferredList.map(d => "N" + d).join(",")}` : ""}`);
+      for (const targetId of deferredList) {
+        state.repCount += 1; flashPacket(nodeId, targetId, "REPLY");
+        const tgt = state.nodes[targetId];
+        tgt.clock = Math.max(tgt.clock, n.clock) + 1;
+        if (!tgt.replies.includes(nodeId)) tgt.replies.push(nodeId);
+        addNodeLog(targetId, "RECV_REPLY", `← Nhận deferred REPLY từ N${nodeId} (${tgt.replies.length}/${tgt.expectedReplies})`);
+        if (!sess.onDone && tgt.raState === "WANTED" && tgt.replies.length >= tgt.expectedReplies && !seat.heldBy) {
+          schedule(() => enterAndCommit(targetId, seatLabel, null), 450);
+        }
+      }
+      renderAll();
+      if (sess.onDone) sess.onDone();
+    }
+
+    function releaseActiveMonitorCs() {
+      const heldIds = Object.keys(activeCsSessions).map(Number).filter(id => state.nodes[id]?.online && state.nodes[id]?.raState === "HELD");
+      if (!heldIds.length) return;
+      const focusSeat = currentSeats()[state.activeFocusSeat];
+      const targetId = (focusSeat?.heldBy && heldIds.includes(focusSeat.heldBy.nodeId)) ? focusSeat.heldBy.nodeId : heldIds[0];
+      commitAndExitCs(targetId);
+    }
+
+    function enterAndCommit(nodeId, seatLabel, overrideDelayMs = null, onDone = null) {
+      const n = state.nodes[nodeId];
+      const seat = currentSeats()[seatLabel];
+      if (!n || !n.online || !seat) return;
+      if (activeCsSessions[nodeId]) {
+        const old = activeCsSessions[nodeId];
+        if (old.timerId) clearTimeout(old.timerId);
+        if (old.leaseTimerId) clearInterval(old.leaseTimerId);
+        delete activeCsSessions[nodeId];
+      }
+
+      const eff = getEffectiveCsConfig(nodeId);
+      const isManual = (overrideDelayMs === null) && (eff.mode === "MANUAL_HOLD");
+      const holdMs = overrideDelayMs !== null ? overrideDelayMs : eff.holdMs;
+
+      n.raState = "HELD"; n.jobStatus = "PROCESSING";
+      seat.wantedBy = seat.wantedBy.filter(w => w.nodeId !== nodeId);
+      seat.heldBy = { nodeId, ts: n.requestTs }; seat.heldCrashed = false;
+      state.fencingToken = state.epoch * 10000 + (n.requestTs || 1) * 10 + nodeId;
+      state.leaseHolder = nodeId;
+      const leaseSec = faultMode === "FD_LEASE" ? eff.leaseTtlSec : 0;
+      state.leaseRemaining = leaseSec; n.leaseRemaining = leaseSec;
+
+      const csDesc = isManual
+        ? `✋ MANUAL_HOLD${faultMode === "FD_LEASE" ? ", Lease " + leaseSec + "s" : ", STRICT_RA"}`
+        : `CS=${eff.holdSec === 0 && overrideDelayMs === null ? "0s thật" : (holdMs / 1000).toFixed(1) + "s"}${faultMode === "FD_LEASE" ? ", Lease " + leaseSec + "s" : ""}`;
+      addLog("ENTER_CS", `N${nodeId} HELD ${seatLabel} (${csDesc}, Fence #${state.fencingToken}) → gọi POST /internal/storage/bookings`);
+      addNodeLog(nodeId, "ENTER_CS", `Đủ ${n.expectedReplies}/${n.expectedReplies} REPLY → HELD ${seatLabel} (${csDesc}, Fence #${state.fencingToken})`);
+      flashPacket(nodeId, "STORAGE", "DB");
+
+      const sess = { nodeId, seatLabel, onDone, timerId: null, leaseTimerId: null, released: false };
+      activeCsSessions[nodeId] = sess;
+
+      if (faultMode === "FD_LEASE" && leaseSec > 0) {
+        sess.leaseTimerId = setInterval(() => {
+          if (sess.released || !n.online) { clearInterval(sess.leaseTimerId); return; }
+          n.leaseRemaining = Math.max(0, +(n.leaseRemaining - 0.25).toFixed(2));
+          if (state.leaseHolder === nodeId) state.leaseRemaining = n.leaseRemaining;
+          renderAll();
+          if (n.leaseRemaining <= 0) {
+            clearInterval(sess.leaseTimerId);
+            handleCsLeaseExpired(nodeId);
+          }
+        }, 250);
+      }
+
+      if (isManual) {
+        addNodeLog(nodeId, "MANUAL_CS", `✋ Đang giữ CS (${seatLabel}) — bấm "✅ Commit & Thoát CS" để ghi vé & xả deferred REPLY!`);
+      } else {
+        sess.timerId = setTimeout(() => commitAndExitCs(nodeId), holdMs);
+        activeTimers.push(sess.timerId);
+      }
+      renderAll();
+    }
+
+    function simSingleBooking(nodeId, seatLabel) {
+      const n = state.nodes[nodeId];
+      if (!n.online || !n.isSynced || n.jobStatus === "PARTITION_BLOCKED") return;
+      const peers = state.activeMembers.filter(p => p !== nodeId);
+      n.expectedReplies = peers.length;
+      state.activeFocusSeat = seatLabel;
+      n.clock += 1; n.requestTs = n.clock; n.raState = "WANTED"; n.activeSeat = seatLabel;
+      n.replies = []; n.jobStatus = "WAITING"; n.lastResult = null;
+      currentSeats()[seatLabel].wantedBy.push({ nodeId, ts: n.requestTs });
+      state.reqCount += peers.length;
+      addLog("REQUEST_CREATED", `N${nodeId} đặt ${seatLabel} — phát ${peers.length} REQUEST (Ep ${n.epoch}, ts=${n.requestTs}, clk=${n.requestTs})`);
+      addNodeLog(nodeId, "SEND_REQ", `→ Phát ${peers.length} REQUEST(${n.requestTs},${nodeId}) tới ${peers.map(p => "N" + p).join(",")}`);
+      peers.forEach((p, idx) => schedule(() => { if (canCommunicate(nodeId, p)) flashPacket(nodeId, p, "REQUEST"); }, idx * 100));
+      renderAll();
+
+      const hasLag = n.activeFault === "LAG_TIMEOUT" || peers.some(p => state.nodes[p].activeFault === "LAG_TIMEOUT");
+      const baseDelay = hasLag ? 1300 : 560;
+      if (hasLag) {
+        schedule(() => {
+          state.retryCount += 1;
+          addLog("RETRY_OUTBOX", `🔁 Outbox Retry (giữ nguyên message_id) + DecisionCache dedup do Lag/Drop!`);
+          addNodeLog(nodeId, "RETRY_REQ", `🔁 Outbox Retry (cùng message_id) do Lag/Packet Loss…`);
+          renderAll();
+        }, 820);
+      }
+
+      const reachable = peers.filter(p => canCommunicate(nodeId, p));
+      reachable.forEach((p, idx) => {
+        const peer = state.nodes[p];
+        schedule(() => {
+          if (!n.online || !peer.online) return;
+          peer.clock = Math.max(peer.clock, n.requestTs) + 1;
+          const sameSeat = peer.activeSeat === seatLabel;
+          const mustDefer = sameSeat && (peer.raState === "HELD" || (peer.raState === "WANTED" && (peer.requestTs < n.requestTs || (peer.requestTs === n.requestTs && peer.id < n.id))));
+          if (mustDefer) {
+            if (!peer.deferred.includes(nodeId)) peer.deferred.push(nodeId);
+            addLog("REPLY_DEFERRED", `N${p} (${peer.raState} ${seatLabel}) hoãn REPLY cho N${nodeId}`);
+            addNodeLog(p, "DEFER", `Hoãn REPLY cho N${nodeId} (đang ${peer.raState} ${seatLabel})`);
+            addNodeLog(nodeId, "WAITING", `Bị N${p} trì hoãn (đang ${peer.raState})`);
+          } else {
+            peer.clock += 1;
+            n.clock = Math.max(n.clock, peer.clock) + 1;
+            state.repCount += 1;
+            if (!n.replies.includes(p)) n.replies.push(p);
+            flashPacket(p, nodeId, "REPLY");
+            addLog("REPLY_RECEIVED", `N${nodeId} nhận REPLY từ N${p} (${n.replies.length}/${n.expectedReplies}) [clk=${n.clock}]`);
+            addNodeLog(nodeId, "RECV_REPLY", `← REPLY từ N${p} (${n.replies.length}/${n.expectedReplies}) [clk=${n.clock}]`);
+            addNodeLog(p, "SEND_REPLY", `→ Trả REPLY ngay cho N${nodeId} (${seatLabel})`);
+          }
+          renderAll();
+        }, baseDelay + idx * 170);
+      });
+
+      schedule(() => {
+        if (!n.online || n.raState !== "WANTED") return;
+        if (n.replies.length >= n.expectedReplies) enterAndCommit(nodeId, seatLabel, null);
+        else if (reachable.length < peers.length) {
+          n.jobStatus = "BLOCKED";
+          addLog("WAIT_TIMEOUT", `N${nodeId} kẹt ở ${n.replies.length}/${n.expectedReplies} REPLY (có peer offline/partition)!`);
+          addNodeLog(nodeId, "BLOCKED", `⚠ Kẹt ${n.replies.length}/${n.expectedReplies} REPLY!`);
+          renderAll();
+        }
+      }, baseDelay + peers.length * 180 + 240);
+    }
+
+    function pickRandomNode(excludeList = []) {
+      const pool = [1, 2, 3, 4, 5].filter(x => !excludeList.includes(x));
+      return pool[Math.floor(Math.random() * pool.length)];
+    }
+
+    // Natural Lamport Clock 5-node simultaneous contention (no fake winner — real clock evolution!)
+    function simFiveContention(crashWinnerInHeld = false) {
+      const targetSeat = nextFreeSeat();
+      state.activeFocusSeat = targetSeat;
+      const activeIds = state.activeMembers.filter(id => state.nodes[id].online);
+      if (activeIds.length === 0) return;
+
+      const tsMap = {};
+      for (const id of activeIds) {
+        const n = state.nodes[id];
+        n.clock += 1; // TRUE Lamport tick on simultaneous button click!
+        tsMap[id] = n.clock;
+        n.requestTs = n.clock;
+        n.raState = "WANTED"; n.activeSeat = targetSeat;
+        n.replies = []; n.expectedReplies = activeIds.length - 1;
+        n.deferred = []; n.jobStatus = "WAITING"; n.lastResult = null;
+        currentSeats()[targetSeat].wantedBy.push({ nodeId: id, ts: n.requestTs });
+        addNodeLog(id, "SEND_REQ", `→ Bấm cùng lúc! Phát ${n.expectedReplies} REQUEST(${n.requestTs},${id}) tranh ${targetSeat}`);
+      }
+      const order = [...activeIds].sort((a, b) => tsMap[a] - tsMap[b] || a - b);
+      const winnerId = order[0];
+      state.reqCount += activeIds.length * (activeIds.length - 1);
+
+      const summaryPairs = order.map(id => `N${id}(${tsMap[id]},${id})`).join(" < ");
+      addLog("REQUEST_CREATED", `${activeIds.length} máy bấm cùng lúc tranh ${targetSeat}! Lamport thật: ${summaryPairs}`);
+      order.forEach((src, i) => schedule(() => { for (const dst of activeIds) if (dst !== src) flashPacket(src, dst, "REQUEST"); }, i * 110));
+
+      schedule(() => {
+        order.forEach((id, rank) => {
+          const immed = order.slice(rank + 1);
+          state.nodes[id].replies = [...immed];
+          state.nodes[id].deferred = [...immed];
+          immed.forEach(s => {
+            flashPacket(s, id, "REPLY");
+            state.nodes[id].clock = Math.max(state.nodes[id].clock, tsMap[s]) + 1;
+            addNodeLog(id, "RECV_REPLY", `← REPLY ngay từ N${s} (${tsMap[s]},${s}) > (${tsMap[id]},${id})`);
+          });
+          if (immed.length) addNodeLog(id, "DEFER", `Trì hoãn REPLY cho ${immed.map(x => "N" + x).join(",")}`);
+        });
+        state.repCount += (activeIds.length * (activeIds.length - 1)) / 2;
+        addLog("REPLY_DEFERRED", `N${winnerId} (${tsMap[winnerId]},${winnerId}) nhỏ nhất → đủ ${activeIds.length - 1}/${activeIds.length - 1} REPLY vào CS trước!`);
+        renderAll();
+      }, 820);
+
+      if (crashWinnerInHeld) {
+        schedule(() => {
+          state.nodes[winnerId].replies = activeIds.filter(x => x !== winnerId);
+          renderAll();
+          enterAndCommit(winnerId, targetSeat, 4500);
+          schedule(() => triggerNodeFault(winnerId, "DEAD"), 1150);
+        }, 1450);
+        return;
+      }
+
+      function runNext(idx) {
+        if (idx >= order.length) {
+          addLog("BOOKING_SUCCESS", `Hoàn tất tranh chấp ${targetSeat}: N${winnerId} chốt vé, ${order.length - 1} máy SEAT_TAKEN! (Bấm chạy lại để thấy Lamport lượt sau tự tách!)`);
+          renderAll();
+          return;
+        }
+        const cid = order[idx];
+        if (!state.nodes[cid].online) { runNext(idx + 1); return; }
+        state.nodes[cid].replies = state.activeMembers.filter(x => x !== cid);
+        renderAll();
+        enterAndCommit(cid, targetSeat, null, () => schedule(() => runNext(idx + 1), 520));
+      }
+      schedule(() => runNext(0), 1480);
+    }
+
+    function simFiveDifferent() {
+      const seatList = ["D01", "D02", "D03", "D04", "D05"];
+      const seats = currentSeats();
+      for (const s of seatList) { seats[s].dbStatus = "AVAILABLE"; seats[s].ticket = null; seats[s].heldBy = null; seats[s].wantedBy = []; }
+      addLog("REQUEST_CREATED", "5 máy bấm cùng lúc đặt D01–D05 — 5 instance RA độc lập, vào CS SONG SONG!");
+      state.reqCount += 20;
+      for (let i = 1; i <= 5; i++) {
+        const n = state.nodes[i];
+        n.clock += 1; n.requestTs = n.clock; n.raState = "WANTED"; n.activeSeat = seatList[i-1]; n.jobStatus = "WAITING";
+        seats[seatList[i-1]].wantedBy.push({ nodeId: i, ts: n.requestTs });
+        addNodeLog(i, "SEND_REQ", `→ Phát 4 REQUEST(${n.requestTs},${i}) cho ${seatList[i-1]}`);
+        for (const p of [1,2,3,4,5]) if (p !== i) flashPacket(i, p, "REQUEST");
+      }
+      renderAll();
+      schedule(() => {
+        state.repCount += 20;
+        for (let i = 1; i <= 5; i++) {
+          const peers = [1,2,3,4,5].filter(p => p !== i);
+          state.nodes[i].replies = peers;
+          peers.forEach(p => { flashPacket(p, i, "REPLY"); addNodeLog(i, "RECV_REPLY", `← REPLY ngay từ N${p} (khác resource)`); });
+          enterAndCommit(i, seatList[i-1], null);
+        }
+      }, 720);
+    }
+
+    function runSelectedScenario() {
+      const code = document.getElementById("scenario-select").value;
+      // For TC02: keep clocks between runs if seats available so user sees clocks naturally collide & diverge!
+      if (code === "TC02" && state && state.activeMembers.length === 5 && !state.partitioned && Object.values(state.nodes).every(n => n.online && n.raState === "RELEASED")) {
+        simFiveContention(false);
+        return;
+      }
+      monitorResetCluster();
+      schedule(() => {
+        if (code === "TC01") simSingleBooking(pickRandomNode(), nextFreeSeat());
+        else if (code === "TC02") simFiveContention(false);
+        else if (code === "TC03") simFiveDifferent();
+        else if (code === "A") { const d = pickRandomNode(); triggerNodeFault(d, "DEAD"); schedule(() => simSingleBooking(pickRandomNode([d]), nextFreeSeat()), 350); }
+        else if (code === "B") simFiveContention(true);
+        else if (code === "C") simScenarioC();
+        else if (code === "D1") { const l = pickRandomNode(); triggerNodeFault(l, "LAG_TIMEOUT"); schedule(() => simSingleBooking(pickRandomNode([l]), nextFreeSeat()), 300); }
+        else if (code === "D2") { triggerNodeFault(4, "PARTITION"); schedule(() => simSingleBooking(pickRandomNode([4, 5]), nextFreeSeat()), 1900); }
+        else if (code === "E") { const d = pickRandomNode(); triggerNodeFault(d, "DEAD"); schedule(() => simSingleBooking(pickRandomNode([d]), nextFreeSeat()), 2900); schedule(() => recoverAndRejoinNode(d), 3300); }
+        else if (code === "F") simScenarioF();
+      }, 120);
+    }
+
+    function simScenarioC() {
+      const seatLabel = nextFreeSeat();
+      state.activeFocusSeat = seatLabel;
+      const hiId = pickRandomNode(), loId = pickRandomNode([hiId]);
+      const others = [1,2,3,4,5].filter(x => x !== hiId && x !== loId);
+      const nHi = state.nodes[hiId], nLo = state.nodes[loId];
+      nHi.clock = 2; nHi.requestTs = 2; nHi.raState = "WANTED"; nHi.activeSeat = seatLabel; nHi.replies = [loId, others[0]]; nHi.deferred = [loId]; nHi.jobStatus = "WAITING";
+      nLo.clock = 5; nLo.requestTs = 5; nLo.raState = "WANTED"; nLo.activeSeat = seatLabel; nLo.replies = [...others]; nLo.jobStatus = "WAITING";
+      currentSeats()[seatLabel].wantedBy.push({ nodeId: hiId, ts: 2 }, { nodeId: loId, ts: 5 });
+      state.reqCount += 8; state.repCount += 5;
+      addLog("REPLY_DEFERRED", `Kịch bản C: N${hiId}(2,${hiId}) đang WANTED & hoãn N${loId}(5,${loId}). Đột ngột N${hiId} bấm 💀 DEAD!`);
+      addNodeLog(loId, "WAITING", `Đã nhận 3/4 REPLY (${others.map(x => "N" + x).join(",")}), đang bị N${hiId} hoãn!`);
+      renderAll();
+      schedule(() => triggerNodeFault(hiId, "DEAD"), 950);
+    }
+
+    function simScenarioF() {
+      const seatLabel = nextFreeSeat();
+      state.activeFocusSeat = seatLabel;
+      const holderId = pickRandomNode(), lagId = pickRandomNode([holderId]);
+      const activeFour = [1,2,3,4,5].filter(x => x !== lagId);
+      const nHold = state.nodes[holderId], nLag = state.nodes[lagId];
+      state.epoch = 2; state.activeMembers = [...activeFour];
+      for (const id of activeFour) { state.nodes[id].epoch = 2; state.nodes[id].clock = 6; state.nodes[id].expectedReplies = 3; }
+      nLag.epoch = 1; nLag.clock = 2; nLag.fdStatus = "EXCLUDED"; nLag.activeFault = "LAG_TIMEOUT"; nLag.isSynced = false;
+      nHold.raState = "HELD"; nHold.activeSeat = seatLabel; nHold.requestTs = 4; nHold.replies = activeFour.filter(x => x !== holderId); nHold.jobStatus = "PROCESSING";
+      state.fencingToken = 20040 + holderId; state.leaseHolder = holderId; state.leaseRemaining = 4.5; nHold.leaseRemaining = 4.5;
+      currentSeats()[seatLabel].heldBy = { nodeId: holderId, ts: 4 };
+      addLog("PEER_SUSPECTED", `Kịch bản F (False Positive): N${lagId} chỉ lag mạng, cụm đã sang Epoch 2 và N${holderId} đang HELD ${seatLabel}.`);
+      renderAll();
+      schedule(() => {
+        flashPacket(lagId, holderId, "REQUEST");
+        addLog("REQUEST_RECEIVED", `📨 Gói REQUEST cũ (ts=2, Epoch 1) của N${lagId} trễ tới N${holderId} khi N${holderId} đang HELD!`);
+        addNodeLog(holderId, "REJOIN_REQ", `🛡️ Chặn gói Epoch 1 (giữ CS an toàn!) → gửi REJOIN_REQUIRED buộc N${lagId} chạy JOIN.`);
+        flashPacket(holderId, lagId, "REPLY");
+        renderAll();
+      }, 950);
+      schedule(() => enterAndCommit(holderId, seatLabel, 850, () => runDynamicRejoin([lagId])), 1950);
+    }
+
+    function submitBookingFromUI() {
+      const seatLabel = selectedSeatByNode[currentBookingNode];
+      if (seatLabel) simSingleBooking(currentBookingNode, seatLabel);
+    }
+
+    function runConnectivityCheck() {
+      for (let i = 1; i <= 5; i++) if (state.nodes[i].online && state.nodes[i].activeFault !== "LAG_TIMEOUT") state.nodes[i].rttMs = 1 + Math.floor(Math.random() * 5);
+      addLog("HEARTBEAT", `Check 6 máy: Active ${state.activeMembers.length}/5, Full-Mesh ${countMeshLinks()}/20, Storage ↔ PG 127.0.0.1 OK.`);
+      renderAll();
+    }
+
+    function countMeshLinks() {
+      let ok = 0;
+      for (let i = 1; i <= 5; i++) for (let j = 1; j <= 5; j++) if (i !== j && canCommunicate(i, j)) ok++;
+      return ok;
+    }
+
+    function nextFreeSeat() {
+      const seats = currentSeats();
+      for (const r of ROWS) for (const c of COLS) {
+        const lbl = r + String(c).padStart(2, "0");
+        if (seats[lbl].dbStatus === "AVAILABLE") return lbl;
+      }
+      return "A05";
+    }
+
+    // ================= RENDERING =================
+    function renderSeatGrid(containerId, isBookingMode) {
+      const el = document.getElementById(containerId);
+      const seats = currentSeats();
+      let html = "";
+      for (const r of ROWS) {
+        html += `<div class="row-label">${r}</div>`;
+        for (const c of COLS) {
+          const label = r + String(c).padStart(2, "0");
+          const s = seats[label];
+          let cls = "available", tag = "Trống";
+          if (s.dbStatus === "SOLD") { cls = "sold"; tag = `N${s.ticket.nodeId}✓`; }
+          else if (!isBookingMode && s.heldBy) {
+            cls = s.heldCrashed ? "held-crash" : "held";
+            tag = s.heldCrashed ? `💀N${s.heldBy.nodeId}` : `H:N${s.heldBy.nodeId}`;
+          }
+          else if (!isBookingMode && s.wantedBy.length > 0) { cls = "wanted"; tag = `W(${s.wantedBy.length})`; }
+          else if (isBookingMode && selectedSeatByNode[currentBookingNode] === label) { cls = "selected"; tag = "Chọn"; }
+          const clickHandler = isBookingMode ? `onclick="pickSeat('${label}')"` : `onclick="focusMonitorSeat('${label}')"`;
+          html += `<div class="seat ${cls}" ${clickHandler}><div>${label}</div><span class="seat-tag">${tag}</span></div>`;
+        }
+      }
+      el.innerHTML = html;
+    }
+
+    function pickSeat(label) { if (currentSeats()[label].dbStatus !== "SOLD") { selectedSeatByNode[currentBookingNode] = label; renderBookingView(); } }
+    function focusMonitorSeat(label) { state.activeFocusSeat = label; renderMonitorView(); }
+
+    function renderTopology() {
+      const edgesEl = document.getElementById("topo-edges");
+      const nodesEl = document.getElementById("topo-nodes");
+      document.getElementById("svg-ingest-lbl").textContent = state.ingestEnabled ? "/internal/events • ON" : "/internal/events • OFF";
+      document.getElementById("svg-ingest-lbl").setAttribute("fill", state.ingestEnabled ? "#86efac" : "#fcd34d");
+
+      // Draw exact perimeter-to-perimeter full-mesh links with realtime live-flow dashes
+      let edgesHtml = "";
+      for (let i = 1; i <= 5; i++) {
+        for (let j = i + 1; j <= 5; j++) {
+          const a = NODE_POS[i], b = NODE_POS[j], ok = canCommunicate(i, j);
+          const dx = b.x - a.x, dy = b.y - a.y, dist = Math.hypot(dx, dy) || 1;
+          const ux = dx / dist, uy = dy / dist;
+          const x1 = (a.x + ux * (NODE_RADIUS + 1)).toFixed(1);
+          const y1 = (a.y + uy * (NODE_RADIUS + 1)).toFixed(1);
+          const x2 = (b.x - ux * (NODE_RADIUS + 1)).toFixed(1);
+          const y2 = (b.y - uy * (NODE_RADIUS + 1)).toFixed(1);
+          if (ok) {
+            edgesHtml += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="rgba(71,85,105,0.55)" stroke-width="1.3" />`;
+            edgesHtml += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="rgba(56,189,248,0.32)" stroke-width="1.3" class="mesh-live-edge" />`;
+          } else {
+            edgesHtml += `<line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#991b1b" stroke-width="1.5" stroke-dasharray="4 4" />`;
+          }
+        }
+      }
+      // Subtle passive link from Control Plane border to Laptop 6 Storage Gateway
+      edgesHtml += `<line x1="306" y1="114" x2="327" y2="114" stroke="rgba(34,197,94,0.35)" stroke-width="1.4" stroke-dasharray="3 3" />`;
+      edgesEl.innerHTML = edgesHtml;
+
+      // Render animated packets layer
+      renderPacketsLayer();
+
+      // Render 5 Peer Nodes with crisp, accurate WANTED / HELD / CRASH / SYNCING visual halos
+      let nodesHtml = "";
+      const seats = currentSeats();
+      for (let i = 1; i <= 5; i++) {
+        const n = state.nodes[i], pos = NODE_POS[i];
+        const isHeldCrashed = n.activeSeat && seats[n.activeSeat]?.heldCrashed && seats[n.activeSeat]?.heldBy?.nodeId === i;
+        let fill = "#1e293b", stroke = "#64748b", subLbl = `CLK:${n.clock}`, halo = "";
+
+        if (!n.online) {
+          fill = "#450a0a"; stroke = "#ef4444"; subLbl = isHeldCrashed ? "💀 HELD" : "DEAD";
+          if (isHeldCrashed) halo = `<circle cx="${pos.x}" cy="${pos.y}" r="${NODE_RADIUS + 4}" fill="none" stroke="#ef4444" class="halo-crash-ripple" />`;
+        } else if (n.fdStatus === "SYNCING" || !n.isSynced) {
+          fill = "#1e1b4b"; stroke = "#818cf8"; subLbl = "JOINING";
+          halo = `<circle cx="${pos.x}" cy="${pos.y}" r="${NODE_RADIUS + 5}" fill="none" stroke="#818cf8" stroke-width="1.8" stroke-dasharray="5 3" class="halo-wanted" />`;
+        } else if (n.jobStatus === "PARTITION_BLOCKED") {
+          fill = "#450a0a"; stroke = "#f87171"; subLbl = "PART-LOCK";
+        } else if (n.raState === "HELD") {
+          fill = "#14532d"; stroke = "#22c55e"; subLbl = `HELD ${n.activeSeat || ""}`;
+          halo = `<circle cx="${pos.x}" cy="${pos.y}" r="${NODE_RADIUS + 2}" fill="none" stroke="#22c55e" class="halo-held-ripple" />` +
+                 `<circle cx="${pos.x}" cy="${pos.y}" r="${NODE_RADIUS + 4}" fill="none" stroke="rgba(34,197,94,0.6)" stroke-width="1.6" />`;
+        } else if (n.raState === "WANTED") {
+          fill = "#451a03"; stroke = "#f59e0b"; subLbl = `W ${n.replies.length}/${n.expectedReplies}`;
+          halo = `<circle cx="${pos.x}" cy="${pos.y}" r="${NODE_RADIUS + 5}" fill="none" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="6 4" class="halo-wanted" />`;
+        }
+
+        // Priority pill shown cleanly beneath node when WANTED or HELD
+        let badge = "";
+        if (n.online && (n.raState === "WANTED" || n.raState === "HELD") && n.requestTs != null) {
+          const bCol = n.raState === "HELD" ? "#16a34a" : "#d97706";
+          badge = `<rect x="${pos.x - 19}" y="${pos.y + NODE_RADIUS + 3}" width="38" height="12" rx="6" fill="${bCol}" />` +
+                  `<text x="${pos.x}" y="${pos.y + NODE_RADIUS + 11.5}" fill="#fff" font-size="7.6" font-weight="800" text-anchor="middle">(${n.requestTs},${i})</text>`;
+        }
+
+        nodesHtml += `<g style="cursor:pointer" onclick="selectBookingNode(${i}); switchView('booking')">
+          ${halo}
+          <circle cx="${pos.x}" cy="${pos.y}" r="${NODE_RADIUS}" fill="${fill}" stroke="${stroke}" stroke-width="2.4" />
+          <text x="${pos.x}" y="${pos.y - 1.5}" fill="#f8fafc" font-size="11.5" font-weight="800" text-anchor="middle">N${i}</text>
+          <text x="${pos.x}" y="${pos.y + 9.5}" fill="#e2e8f0" font-size="7.3" font-weight="700" text-anchor="middle">${subLbl}</text>
+          ${badge}
+        </g>`;
+      }
+      nodesEl.innerHTML = nodesHtml;
+    }
+
+    function statePill(n) {
+      if (!n.online) return `<span class="pill pill-offline">DEAD</span>`;
+      if (n.fdStatus === "SYNCING" || !n.isSynced) return `<span class="pill pill-epoch">SYNCING</span>`;
+      if (n.jobStatus === "PARTITION_BLOCKED") return `<span class="pill pill-offline">PART_LOCK</span>`;
+      if (n.raState === "HELD") return `<span class="pill pill-held">HELD(${n.activeSeat})</span>`;
+      if (n.raState === "WANTED") return `<span class="pill pill-wanted">WAIT(${n.activeSeat})</span>`;
+      return `<span class="pill pill-released">RELEASED</span>`;
+    }
+
+    function renderMonitorView() {
+      const st = SHOWTIMES[currentShowtime];
+      document.getElementById("m-screen-title").textContent = `MÀN HÌNH — ${st.title.toUpperCase()} • ${st.room} • ${st.time} (${st.price})`;
+      document.getElementById("m-online").textContent = `${state.activeMembers.length}/5`;
+      document.getElementById("m-online").style.color = state.activeMembers.length >= 3 ? "var(--held)" : "var(--sold)";
+      document.getElementById("m-run").textContent = `Ep${state.epoch} • ${state.runId}`;
+      document.getElementById("m-req").textContent = state.reqCount;
+      document.getElementById("m-retry-sub").textContent = `Retry: ${state.retryCount}`;
+      document.getElementById("m-rep").textContent = state.repCount;
+      document.getElementById("m-quorum-sub").textContent = `Cần ${Math.max(0, state.activeMembers.length - 1)}/${Math.max(0, state.activeMembers.length - 1)} peer`;
+      document.getElementById("m-fence-sub").textContent = `Fence #${state.fencingToken}`;
+      const leaseEl = document.getElementById("m-lease-val");
+      if (state.leaseHolder && state.leaseRemaining > 0) {
+        leaseEl.textContent = `N${state.leaseHolder} ${state.leaseRemaining.toFixed(1)}s`;
+        leaseEl.style.color = state.nodes[state.leaseHolder].online ? "var(--held)" : "var(--wanted)";
+      } else { leaseEl.textContent = "IDLE"; leaseEl.style.color = "var(--muted)"; }
+      document.getElementById("m-success").textContent = state.successCount;
+      document.getElementById("m-reject").textContent = state.rejectCount;
+      document.getElementById("m-mode-sub").textContent = faultMode;
+      const mutEl = document.getElementById("m-mutex");
+      mutEl.textContent = state.mutexStatus;
+      mutEl.style.color = state.mutexStatus === "PASS ✓" ? "var(--held)" : "var(--wanted)";
+      document.getElementById("m-epoch-pill").textContent = `Ep ${state.epoch} • [${state.activeMembers.join(",")}]`;
+      document.getElementById("m-part-badge").style.display = state.partitioned ? "inline-flex" : "none";
+
+      renderSeatGrid("monitor-seat-grid", false);
+      renderTopology();
+
+      const fSeat = currentSeats()[state.activeFocusSeat] || currentSeats()["A05"];
+      document.getElementById("m-active-res").textContent = `${currentShowtime}:${fSeat.label}`;
+      const heldOnlineIds = Object.keys(activeCsSessions).map(Number).filter(id => state.nodes[id]?.online && state.nodes[id]?.raState === "HELD");
+      const mRelBtn = document.getElementById("btn-m-release-cs");
+      if (heldOnlineIds.length) {
+        const targetRel = (fSeat.heldBy && heldOnlineIds.includes(fSeat.heldBy.nodeId)) ? fSeat.heldBy.nodeId : heldOnlineIds[0];
+        mRelBtn.style.display = "inline-flex";
+        mRelBtn.textContent = `✅ Commit & Thoát CS (N${targetRel})`;
+      } else {
+        mRelBtn.style.display = "none";
+      }
+      const chainParts = [];
+      if (fSeat.heldBy) chainParts.push(`N${fSeat.heldBy.nodeId}[${fSeat.heldCrashed ? "CRASHED_HELD" : "HELD"}]`);
+      [...fSeat.wantedBy].sort((a, b) => a.ts - b.ts || a.nodeId - b.nodeId).forEach(w => chainParts.push(`N${w.nodeId}(${w.ts},${w.nodeId})`));
+      if (chainParts.length) document.getElementById("m-priority-chain").textContent = chainParts.join(" → ");
+      else if (fSeat.dbStatus === "SOLD") document.getElementById("m-priority-chain").textContent = `${fSeat.label} SOLD: Node ${fSeat.ticket.nodeId} (${fSeat.ticket.id})`;
+      else document.getElementById("m-priority-chain").textContent = `Bấm ▶ Chạy nhiều lần để xem Lamport Clock lúc trùng, lúc tách tự nhiên!`;
+
+      document.getElementById("m-node-table").innerHTML = [1,2,3,4,5].map(i => {
+        const n = state.nodes[i];
+        return `<tr style="cursor:pointer" onclick="selectBookingNode(${i}); switchView('booking')">
+          <td class="mono" style="font-weight:700">N${i}</td>
+          <td class="mono" style="color:#a5b4fc">${n.epoch}</td>
+          <td class="mono" style="font-weight:700">${n.clock}</td>
+          <td class="mono">${n.requestTs ?? "—"}</td>
+          <td class="mono">${n.raState === "RELEASED" ? "0/" + n.expectedReplies : n.replies.length + "/" + n.expectedReplies}</td>
+          <td>${statePill(n)}</td>
+          <td class="mono" style="color:${n.activeFault === "NONE" ? "var(--muted)" : "#fca5a5"}">${n.activeFault}</td>
+        </tr>`;
+      }).join("");
+
+      document.getElementById("m-conn-table").innerHTML = [1,2,3,4,5].map(i => {
+        const n = state.nodes[i];
+        let fdBadge = '<span class="pill pill-held">ALIVE</span>';
+        if (!n.online && n.fdStatus === "EXCLUDED") fdBadge = '<span class="pill pill-offline">EXCLUDED</span>';
+        else if (!n.online) fdBadge = '<span class="pill pill-wanted">SUSPECT</span>';
+        else if (n.fdStatus === "SYNCING" || !n.isSynced) fdBadge = '<span class="pill pill-epoch">SYNCING</span>';
+        else if (n.jobStatus === "PARTITION_BLOCKED") fdBadge = '<span class="pill pill-offline">MINORITY</span>';
+        else if (n.activeFault === "LAG_TIMEOUT") fdBadge = '<span class="pill pill-wanted">LAG</span>';
+        return `<tr>
+          <td class="mono" style="font-weight:700">N${i}</td>
+          <td>${fdBadge}</td>
+          <td class="mono">${n.online ? n.rttMs + "ms" : "—"}</td>
+          <td class="mono">${n.epoch}</td>
+          <td>${n.online ? '<span style="color:#86efac; font-weight:700">:8090 OK</span>' : '<span style="color:#fca5a5; font-weight:700">ERR</span>'}</td>
+        </tr>`;
+      }).join("");
+
+      const okLinks = countMeshLinks();
+      const meshCountEl = document.getElementById("m-mesh-count");
+      meshCountEl.textContent = `${okLinks}/20`;
+      meshCountEl.style.color = okLinks === 20 ? "var(--held)" : "var(--wanted)";
+
+      let mHtml = `<thead><tr><th>→</th><th>N1</th><th>N2</th><th>N3</th><th>N4</th><th>N5</th></tr></thead><tbody>`;
+      for (let i = 1; i <= 5; i++) {
+        mHtml += `<tr><th>N${i}</th>`;
+        for (let j = 1; j <= 5; j++) {
+          if (i === j) mHtml += `<td class="cell-self">—</td>`;
+          else if (canCommunicate(i, j)) mHtml += `<td><span class="cell-ok">✓</span></td>`;
+          else mHtml += `<td><span class="cell-fail">✗</span></td>`;
+        }
+        mHtml += `</tr>`;
+      }
+      document.getElementById("m-mesh-table").innerHTML = mHtml + `</tbody>`;
+
+      let filteredLogs = logFilter === "ALL" ? state.logs : state.logs.filter(l => l.cat === logFilter);
+      if (logNodeFilter !== "ALL") {
+        filteredLogs = filteredLogs.filter(l => (l.actor || "").includes(logNodeFilter) || l.text.includes(logNodeFilter));
+      }
+      document.getElementById("m-log-count").textContent = `${filteredLogs.length}`;
+      const headHtml = `<div class="log-head"><span>#</span><span>+ms</span><span>Nguồn</span><span>Ep·Clk</span><span>Sự kiện</span><span>Chi tiết (Resource / Kết quả)</span></div>`;
+      const rowsHtml = filteredLogs.map(l => {
+        const shortKind = l.kind.replace("BOOKING_", "").replace("REQUEST_", "REQ_").replace("REPLY_", "REP_").replace("DEMO_SESSION_", "DEMO_");
+        return `<div class="log-row">
+          <span style="color:#64748b">${String(l.seq).padStart(2,"0")}</span>
+          <span style="color:#94a3b8">${l.mono || "+0.0s"}</span>
+          <span style="color:#e2e8f0; font-weight:700">${l.actor || "SYS"}</span>
+          <span style="color:#a5b4fc">${l.epClk || "E1"}</span>
+          <span><span class="log-tag" style="${logBadgeStyle(l.kind)}">${shortKind}</span></span>
+          <span style="color:#e2e8f0">${l.text}</span>
+        </div>`;
+      }).join("");
+      document.getElementById("m-event-log").innerHTML = headHtml + rowsHtml;
+    }
+
+    function renderBookingView() {
+      const n = state.nodes[currentBookingNode];
+      const st = SHOWTIMES[currentShowtime];
+      document.getElementById("b-seatmap-title").textContent = `🪑 Sơ đồ ghế — ${st.room} • Suất #${st.id} (${st.time})`;
+      document.getElementById("b-screen-title").textContent = `MÀN HÌNH CHIẾU — ${st.title.toUpperCase()}`;
+      document.getElementById("b-seat-price").textContent = st.price;
+
+      document.getElementById("b-node-badge").textContent = `Node 0${n.id} • ${n.ip}:8080`;
+      document.getElementById("b-epoch-badge").textContent = `Epoch ${n.epoch}`;
+      document.getElementById("b-mode-badge").textContent = faultMode;
+      document.getElementById("b-online-status").innerHTML = n.online
+        ? `<span class="dot dot-online"></span> Online`
+        : `<span class="dot dot-offline"></span> DEAD (Giả lập Crash)`;
+
+      renderSeatGrid("booking-seat-grid", true);
+      document.getElementById("b-selected-seat").textContent = selectedSeatByNode[currentBookingNode];
+      document.getElementById("b-job-status").textContent = n.jobStatus;
+
+      const isPending = ["WAITING", "BLOCKED", "PROCESSING", "PARTITION_BLOCKED", "SYNCING"].includes(n.jobStatus) || !n.isSynced;
+      document.getElementById("b-submit-btn").disabled = isPending || !n.online;
+      const bRelBtn = document.getElementById("btn-b-release-cs");
+      if (bRelBtn) {
+        const isHeldLive = n.online && n.raState === "HELD" && !!activeCsSessions[n.id];
+        bRelBtn.style.display = isHeldLive ? "inline-flex" : "none";
+      }
+
+      const repCount = n.replies.length, exp = n.expectedReplies;
+      document.getElementById("b-reply-ratio").textContent = `REPLY: ${repCount} / ${exp}`;
+      document.getElementById("b-progress-bar").style.width = `${exp > 0 ? Math.min(100, (repCount / exp) * 100) : 0}%`;
+
+      const otherPeers = [1,2,3,4,5].filter(p => p !== n.id);
+      document.getElementById("b-peer-replies").innerHTML = otherPeers.map(p => {
+        const excluded = !state.activeMembers.includes(p) && state.activeMembers.includes(n.id);
+        const got = n.replies.includes(p);
+        const reachable = canCommunicate(n.id, p);
+        let cls = "", label = `N${p} • —`;
+        if (excluded) { cls = "excl"; label = `N${p} (loại)`; }
+        else if (got) { cls = "ok"; label = `N${p} ✓ REP`; }
+        else if (!reachable) { cls = "off"; label = `N${p} ✗ OFF`; }
+        else if (isPending) { cls = "wait"; label = `N${p} ⏳ chờ`; }
+        return `<div class="peer-chip ${cls}">${label}</div>`;
+      }).join("");
+
+      document.getElementById("b-local-log-count").textContent = `${n.logs.length} dòng`;
+      const localHead = `<div class="local-log-head"><span>+ms</span><span>Clk</span><span>Sự kiện</span><span>Chi tiết nguồn &amp; kết quả</span></div>`;
+      const localRows = n.logs.map(l => `<div class="local-log-row">
+        <span style="color:#94a3b8">${l.mono || "+0.0s"}</span>
+        <span style="color:#a5b4fc; font-weight:700">C${l.clk ?? 0}</span>
+        <span><span class="log-tag" style="${logBadgeStyle(l.kind)}">${l.kind}</span></span>
+        <span style="color:#e2e8f0">${l.text}</span>
+      </div>`).join("");
+      document.getElementById("b-local-log").innerHTML = localHead + localRows;
+
+      const labelEl = document.getElementById("b-progress-label"), detailEl = document.getElementById("b-progress-detail");
+      if (!n.online) { labelEl.textContent = `💀 Node ${n.id} đang DEAD (Giả lập Crash)`; detailEl.textContent = `Ngừng phản hồi RA & Heartbeat. Bấm "🔄 Tắt lỗi & Tái gia nhập" để chạy 4 bước JOIN!`; }
+      else if (n.jobStatus === "SYNCING" || !n.isSynced) { labelEl.textContent = `🔄 SYNCING (is_synced=false) — Gửi JOIN / chờ JOIN_ACK`; detailEl.textContent = `Đang đồng bộ Lamport Clock, Epoch và active_nodes từ các máy sống.`; }
+      else if (n.jobStatus === "PARTITION_BLOCKED") { labelEl.textContent = `🛡️ PARTITION_BLOCKED — Cụm thiểu số (< 3/5)`; detailEl.textContent = `Tự khóa để chống Split-Brain! Bấm "🔄 Tắt lỗi & Tái gia nhập" để nối lại mạng.`; }
+      else if (n.jobStatus === "BLOCKED") { labelEl.textContent = `⚠ BLOCKED (${repCount}/${exp}) — Thiếu REPLY`; detailEl.textContent = faultMode === "FD_LEASE" ? `Heartbeat FD sẽ loại peer chết qua đa số ≥3/5 để tự đổi mẫu số REPLY.` : `STRICT_RA giữ WANTED an toàn — bấm "🔄 Reset cụm" hoặc chuyển FD + Lease.`; }
+      else if (n.jobStatus === "PROCESSING") {
+        const effCs = getEffectiveCsConfig(n.id);
+        const leaseTxt = faultMode === "FD_LEASE" ? `Lease ${n.leaseRemaining.toFixed(1)}s` : "STRICT_RA (No Lease)";
+        labelEl.textContent = `🔓 HELD (${effCs.mode === "MANUAL_HOLD" ? "✋ Giữ tay" : effCs.shortLabel}) — ${leaseTxt} | Fence #${state.fencingToken}`;
+        detailEl.textContent = effCs.mode === "MANUAL_HOLD"
+          ? `Đang đứng yên trong CS! Bấm "✅ Commit & Thoát CS" để ghi PG & xả deferred REPLY, hoặc bấm 💀 DEAD để test Kịch bản B.`
+          : `Đang gọi POST /internal/storage/bookings lên Laptop 6 — có thể bấm "✅ Commit & Thoát CS" sớm hoặc 💀 DEAD để test Kịch bản B!`;
+      }
+      else if (n.jobStatus === "SUCCESS") { labelEl.textContent = `✅ Đặt vé thành công!`; detailEl.textContent = `Storage API Laptop 6 đã COMMIT vào PG 127.0.0.1 và xả deferred REPLY.`; }
+      else if (n.jobStatus === "SEAT_TAKEN") { labelEl.textContent = `❌ Ghế đã bán (SEAT_TAKEN)`; detailEl.textContent = `Đọc lại PG qua Storage API thấy ghế đã có chủ.`; }
+      else { labelEl.textContent = `Sẵn sàng đặt vé (Cần ${exp}/${exp} REPLY trong Epoch ${n.epoch})`; detailEl.textContent = `Chọn ghế trống hoặc tự bấm gây sự cố trên Node ${n.id} ở thanh dưới cùng.`; }
+
+      const tkBox = document.getElementById("b-ticket-box");
+      if (n.lastResult && n.lastResult.status === "SUCCESS") {
+        tkBox.style.display = "block"; tkBox.style.borderColor = "var(--held)"; tkBox.style.background = "linear-gradient(135deg, rgba(20,83,45,0.45), rgba(15,23,42,0.85))";
+        tkBox.innerHTML = `<div style="display:flex; justify-content:space-between; align-items:center;"><span style="font-weight:800; color:#86efac;">🎟️ VÉ ĐIỆN TỬ — ${n.lastResult.ticketId}</span><span class="pill pill-held mono">PG COMMITTED</span></div>
+          <div style="font-size:10.5px; margin-top:2px;">${st.title} (${st.time}) • Ghế <b>${n.lastResult.seat}</b> • Guest N${n.id} • ${st.price}</div>`;
+      } else if (n.lastResult && n.lastResult.status === "SEAT_TAKEN") {
+        tkBox.style.display = "block"; tkBox.style.borderColor = "var(--sold)"; tkBox.style.background = "rgba(127,29,29,0.3)";
+        tkBox.innerHTML = `<div style="font-weight:800; color:#fca5a5;">GHẾ ${n.lastResult.seat} ĐÃ BÁN (SEAT_TAKEN)</div>
+          <div style="font-size:10.5px;">Đã thuộc Node ${n.lastResult.owner}. Vui lòng chọn ghế trống khác!</div>`;
+      } else tkBox.style.display = "none";
+
+      document.getElementById("b-ln-ip").textContent = `Node ${n.id} • ${n.ip}:8080`;
+      document.getElementById("b-ln-clock").textContent = `Clk:${n.clock} | TS:${n.requestTs ?? "—"} | Lease:${n.leaseRemaining ? n.leaseRemaining.toFixed(1) + "s" : "—"}`;
+      document.getElementById("b-ln-state").innerHTML = `${statePill(n)} <span class="mono" style="font-size:10px; color:var(--muted)">sync:${n.isSynced ? "✓" : "✗"}</span>`;
+      const pTxt = [1,2,3,4,5].filter(p => p !== n.id).map(p => `N${p}${canCommunicate(n.id, p) ? "✓" : "✗"}`).join(" ");
+      document.getElementById("b-ln-peers").textContent = `${pTxt} | Defer:${n.deferred.length ? n.deferred.map(d => "N" + d).join(",") : "—"}`;
+
+      document.getElementById("b-fault-title").textContent = `🎛️ Tự giả lập sự cố trên Node ${n.id}:`;
+      const fPill = document.getElementById("b-active-fault-pill");
+      fPill.textContent = n.activeFault === "NONE" ? "NONE (ALIVE)" : n.activeFault;
+      fPill.className = n.activeFault === "NONE" ? "pill pill-held mono" : "pill pill-offline mono";
+      document.getElementById("btn-local-dead").className = n.activeFault === "DEAD" ? "btn fault-on" : "btn danger";
+      document.getElementById("btn-local-lag").className = n.activeFault === "LAG_TIMEOUT" ? "btn warn-on" : "btn warn";
+      document.getElementById("btn-local-part").className = state.partitioned ? "btn warn-on" : "btn warn";
+      document.getElementById("btn-local-rejoin").disabled = (n.activeFault === "NONE" && n.online && !state.partitioned);
+    }
+
+    function renderOverview() {
+      document.getElementById("ov-mode-pill").textContent = `Mode: ${faultMode} • Epoch ${state.epoch} • Active: ${state.activeMembers.length}/5`;
+      const el = document.getElementById("overview-grid");
+      let html = "";
+      for (let i = 1; i <= 5; i++) {
+        const n = state.nodes[i];
+        const hasFault = n.activeFault !== "NONE" || !n.online || state.partitioned;
+        html += `<div class="mini-laptop">
+          <div style="cursor:pointer" onclick="selectBookingNode(${i}); switchView('booking')">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+              <span style="font-weight:800; font-size:13px;">💻 Laptop ${i} — N${i} (Ep ${n.epoch})</span>
+              ${statePill(n)}
+            </div>
+            <div class="mono" style="font-size:10px; color:var(--muted);">${n.ip}:8080 • Clk:<b>${n.clock}</b> • Sync:${n.isSynced ? "✓" : "✗"} • Fault:${n.activeFault}</div>
+          </div>
+          <div style="background:rgba(7,13,27,0.85); border:1px solid var(--border); border-radius:7px; padding:6px 8px; font-size:11px;">
+            <div>Job: <b class="mono">${n.jobStatus}</b> • REPLY cần: <b class="mono" style="color:#e9d5ff">${n.replies.length}/${n.expectedReplies}</b></div>
+            <div class="mono" style="font-size:9.8px; color:var(--muted); overflow:hidden; text-overflow:ellipsis; white-space:nowrap;">${n.logs[0] ? n.logs[0].kind + " — " + n.logs[0].text : "—"}</div>
+          </div>
+          <div class="mini-actions">
+            <button class="btn primary" style="padding:3px 7px; font-size:10.5px;" ${(!n.online || !n.isSynced || n.jobStatus === "PARTITION_BLOCKED" || n.raState === "HELD") ? "disabled" : ""} onclick="simSingleBooking(${i}, nextFreeSeat())">🎟️ Đặt vé</button>
+            ${(n.online && n.raState === "HELD" && activeCsSessions[i]) ? `<button class="btn success" style="padding:3px 7px; font-size:10.5px;" onclick="commitAndExitCs(${i})">✅ Thoát CS</button>` : ""}
+            <button class="btn ${n.activeFault === "DEAD" ? "fault-on" : "danger"}" style="padding:3px 7px; font-size:10.5px;" onclick="triggerNodeFault(${i}, 'DEAD')">💀 DEAD</button>
+            <button class="btn ${n.activeFault === "LAG_TIMEOUT" ? "warn-on" : "warn"}" style="padding:3px 7px; font-size:10.5px;" onclick="triggerNodeFault(${i}, 'LAG_TIMEOUT')">🐢 Lag</button>
+            <button class="btn success" style="padding:3px 7px; font-size:10.5px;" ${!hasFault ? "disabled" : ""} onclick="recoverAndRejoinNode(${i})">🔄 Tái gia nhập</button>
+          </div>
+        </div>`;
+      }
+      html += `<div class="mini-laptop is-monitor">
+        <div style="cursor:pointer" onclick="switchView('monitor')">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+            <span style="font-weight:800; font-size:13px; color:#c7d2fe;">🖥️ Laptop 6 — Monitor + Storage</span>
+            <span class="pill pill-epoch">Ep ${state.epoch}</span>
+          </div>
+          <div class="mono" style="font-size:10px; color:#a5b4fc;">:8090 ↔ PG 127.0.0.1 (🔒 5432 đóng LAN)</div>
+        </div>
+        <div style="background:rgba(7,13,27,0.85); border:1px solid #4338ca; border-radius:7px; padding:6px 8px; font-size:11px;">
+          <div>Full-Mesh: <b class="mono">${countMeshLinks()}/20</b> • Fence: <b class="mono">#${state.fencingToken}</b> • Lease: <b class="mono">${state.leaseRemaining ? state.leaseRemaining.toFixed(1) + "s" : "IDLE"}</b></div>
+          <div>REQ/REP: <b class="mono">${state.reqCount}/${state.repCount}</b> • SOLD: <b class="mono" style="color:#86efac">${state.successCount}</b> • Mutex: <b>${state.mutexStatus}</b></div>
+        </div>
+        <div class="mini-actions">
+          <button class="btn ${faultMode === "FD_LEASE" ? "mode-fd" : "mode-strict"}" style="padding:3px 7px; font-size:10.5px;" onclick="toggleFaultMode()">Đổi Mode (${faultMode})</button>
+          <button class="btn success" style="padding:3px 7px; font-size:10.5px;" onclick="monitorResetCluster()">🔄 Reset cụm</button>
+          <button class="btn primary" style="padding:3px 7px; font-size:10.5px;" onclick="switchView('monitor')">Mở Dashboard →</button>
+        </div>
+      </div>`;
+      el.innerHTML = html;
+    }
+
+    function renderAll() {
+      updateCsConfigBadges();
+      renderMonitorView();
+      renderBookingView();
+      renderOverview();
+    }
+
+    monitorResetCluster();
+  </script>
+</body>
+</html>
