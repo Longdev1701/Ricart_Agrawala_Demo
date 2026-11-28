@@ -1,0 +1,44 @@
+{
+  "ra_request": {
+    "version": 1,
+    "run_id": "demo-001",
+    "epoch": 1,
+    "message_id": "11111111-1111-4111-8111-111111111111",
+    "type": "REQUEST",
+    "sender_id": 1,
+    "receiver_id": 2,
+    "resource": { "showtime_id": 101, "seat_id": 5 },
+    "request_id": "22222222-2222-4222-8222-222222222222",
+    "request_ts": 4,
+    "clock": 4
+  },
+  "ra_reply": {
+    "version": 1,
+    "run_id": "demo-001",
+    "epoch": 1,
+    "message_id": "33333333-3333-4333-8333-333333333333",
+    "in_reply_to": "11111111-1111-4111-8111-111111111111",
+    "type": "REPLY",
+    "sender_id": 2,
+    "receiver_id": 1,
+    "resource": { "showtime_id": 101, "seat_id": 5 },
+    "request_id": "22222222-2222-4222-8222-222222222222",
+    "clock": 6
+  },
+  "demo_reset": {
+    "new_run_id": "demo-002",
+    "fault_mode": "FD_LEASE",
+    "suspect_timeout_ms": 3000,
+    "lease_ttl_ms": 5000,
+    "artificial_delay_ms": 0,
+    "cs_mode": "AUTO",
+    "cs_hold_ms": 0,
+    "clear_showtime_id": null
+  },
+  "cs_config": {
+    "target_node_id": null,
+    "cs_mode": "MANUAL_HOLD",
+    "cs_hold_ms": 0,
+    "lease_ttl_ms": 5000
+  }
+}
