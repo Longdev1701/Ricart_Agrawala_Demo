@@ -1,0 +1,96 @@
+export interface ShowtimeDto {
+  id: number;
+  movie_id: number;
+  movie_title: string;
+  room_id: number;
+  room_name: string;
+  starts_at: string;
+  price_vnd: number;
+}
+
+export interface TicketDto {
+  ticket_id: string;
+  request_id: string;
+  showtime_id: number;
+  seat_id: number;
+  seat_label: string;
+  booked_by_node: number;
+  customer_name: string;
+  price_vnd: number;
+  created_at: string;
+}
+
+export interface SeatDto {
+  seat_id: number;
+  room_id: number;
+  label: string;
+  status: "AVAILABLE" | "SOLD";
+  ticket?: TicketDto | null;
+}
+
+export interface BookingJobRecord {
+  request_id: string;
+  resource: { showtime_id: number; seat_id: number };
+  customer_name: string;
+  status: string;
+  epoch: number;
+  request_ts?: number | null;
+  replies_received: number;
+  replies_expected: number;
+  received_peers: number[];
+  pending_peers: number[];
+  fencing_token?: number | null;
+  lease_remaining_ms?: number | null;
+  ticket?: TicketDto | null;
+  error_code?: string | null;
+}
+
+export interface LocalLogEntry {
+  seq: number;
+  mono_ms: number;
+  clock: number;
+  kind: string;
+  message: string;
+}
+
+export interface PeerHealthDto {
+  peer_id: number;
+  url: string;
+  reachable: boolean;
+  rtt_ms?: number | null;
+  run_id_match: boolean;
+  suspected: boolean;
+  in_active_members: boolean;
+}
+
+export interface ResourceStatusDto {
+  resource: { showtime_id: number; seat_id: number };
+  state: "RELEASED" | "WANTED" | "HELD";
+  active_request_id?: string | null;
+  request_ts?: number | null;
+  pending_peers: number[];
+  deferred_peers: number[];
+  lease_remaining_ms?: number | null;
+}
+
+export interface NodeStatusDto {
+  node_id: number;
+  bind_addr: string;
+  monitor_url: string;
+  cluster_connected: boolean;
+  run_id: string;
+  clock: number;
+  epoch: number;
+  is_synced: boolean;
+  fault_mode: "RA_OFF" | "STRICT_RA" | "FD_LEASE";
+  active_fault: "NONE" | "DEAD" | "LAG_TIMEOUT" | "PACKET_LOSS" | "PARTITION";
+  cs_mode: "AUTO" | "MANUAL_HOLD";
+  cs_hold_ms: number;
+  lease_ttl_ms: number;
+  demo_fault_controls: boolean;
+  active_members: number[];
+  replies_expected: number;
+  peer_health: PeerHealthDto[];
+  resources: ResourceStatusDto[];
+  local_ra_logs: LocalLogEntry[];
+}
