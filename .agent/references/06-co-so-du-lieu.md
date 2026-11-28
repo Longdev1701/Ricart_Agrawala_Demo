@@ -29,7 +29,7 @@ CREATE TABLE bookings (
   id UUID PRIMARY KEY,
   request_id UUID NOT NULL UNIQUE,
   showtime_id BIGINT NOT NULL, seat_id BIGINT NOT NULL, room_id BIGINT NOT NULL,
-  node_id INT NOT NULL CHECK (node_id BETWEEN 1 AND 5),
+  node_id INT NOT NULL CHECK (node_id BETWEEN 1 AND 4),
   customer_name TEXT NOT NULL, price_vnd BIGINT NOT NULL CHECK (price_vnd >= 0),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   FOREIGN KEY (showtime_id, room_id) REFERENCES showtimes(id, room_id),
@@ -41,7 +41,7 @@ CREATE TABLE resource_fencing (
   showtime_id BIGINT NOT NULL REFERENCES showtimes(id),
   seat_id BIGINT NOT NULL REFERENCES seats(id),
   last_fencing_token BIGINT NOT NULL DEFAULT 0,
-  updated_by_node INT NOT NULL CHECK (updated_by_node BETWEEN 1 AND 5),
+  updated_by_node INT NOT NULL CHECK (updated_by_node BETWEEN 1 AND 4),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (showtime_id, seat_id)
 );
@@ -69,15 +69,15 @@ Một dòng bookings nghĩa là đã bán; không cần cập nhật cột sold 
 5. Nếu trống, `INSERT bookings`. Unique violation trên cặp ghế/suất chiếu là bảo vệ cuối; xử lý đúng lỗi, không báo thành công giả.
 6. `COMMIT`; khi kết quả transaction đã xác định, thoát CS và trả các `REPLY` đang hoãn. Với lỗi không rõ outcome, xem quy tắc ở 04.
 
-Không mở transaction trước lúc chờ 4 REPLY. Không lấy SQL advisory lock, SELECT FOR UPDATE hay SERIALIZABLE để thay thế RA trong demo. Ràng buộc UNIQUE vẫn phải giữ cho dữ liệu chính thức.
+Không mở transaction trước lúc chờ 3 REPLY. Không lấy SQL advisory lock, SELECT FOR UPDATE hay SERIALIZABLE để thay thế RA trong demo. Ràng buộc UNIQUE vẫn phải giữ cho dữ liệu chính thức.
 
 ## 3. Seed dữ liệu (Idempotent)
 
 - 3 phim demo (poster local hoặc có quyền sử dụng), 2 phòng, mỗi phòng 5 hàng × 8 ghế, nhãn A01–E08.
 - Tạo các suất chiếu demo có ID ổn định, ví dụ `101`/`102`. Ghế `A05` phòng 1 có ID ổn định `5`.
 - **Bắt buộc idempotent:** dùng `INSERT ... ON CONFLICT DO NOTHING` với ID tường minh và đồng bộ lại sequence (`SELECT setval(pg_get_serial_sequence(...), COALESCE(MAX(id), 1))`) để chạy lại seed nhiều lần không làm trùng dữ liệu hay nhảy ID cố định của test case.
-- Có ít nhất 5 ghế trống trong suất demo. Để tránh xung đột giữa test, dùng suất chiếu mới mỗi kịch bản hoặc reset seed sau khi mọi Node đã idle.
-- Tên khách giả: Guest N1–N5. Giá ví dụ 85.000 VND; không tích hợp thanh toán thật.
+- Có ít nhất 4 ghế trống trong suất demo. Để tránh xung đột giữa test, dùng suất chiếu mới mỗi kịch bản hoặc reset seed sau khi mọi Node đã idle.
+- Tên khách giả: Guest N1–N4. Giá ví dụ 85.000 VND; không tích hợp thanh toán thật.
 - Dùng migrations chạy một lần trước khi khởi động Node, không reset DB lúc còn job active.
 
 ## 4. Sandbox so sánh bật/tắt thuật toán
@@ -91,14 +91,14 @@ CREATE TABLE sandbox_attempts (
   mode TEXT NOT NULL CHECK (mode IN ('RA_ON', 'RA_OFF')),
   showtime_id BIGINT NOT NULL REFERENCES showtimes(id),
   seat_id BIGINT NOT NULL REFERENCES seats(id),
-  node_id INT NOT NULL CHECK (node_id BETWEEN 1 AND 5),
+  node_id INT NOT NULL CHECK (node_id BETWEEN 1 AND 4),
   outcome TEXT NOT NULL CHECK (outcome IN ('SUCCESS', 'REJECTED', 'ERROR')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX idx_sandbox_run_resource ON sandbox_attempts(run_id, showtime_id, seat_id);
 ```
 
-Mỗi job test đọc xem đã có dòng `outcome = 'SUCCESS'` cho `(run_id, showtime_id, seat_id)` chưa, thêm delay sau đọc (`read_delay_ms`) để tăng cửa sổ tranh chấp, rồi chèn nếu còn trống. Có thể dùng barrier riêng ở chế độ `RA_OFF` để buộc 5 lần đọc xảy ra trước 5 lần ghi. **Không** đưa barrier đó vào CS của chế độ `RA_ON`, vì sẽ tự gây deadlock (endpoint `/internal/test/sandbox-book` phải trả `400` nếu nhận `mode = RA_ON` kèm `use_read_barrier = true`). Dùng cùng workload/delay khác ngoài barrier và ghi rõ phương pháp.
+Mỗi job test đọc xem đã có dòng `outcome = 'SUCCESS'` cho `(run_id, showtime_id, seat_id)` chưa, thêm delay sau đọc (`read_delay_ms`) để tăng cửa sổ tranh chấp, rồi chèn nếu còn trống. Có thể dùng barrier riêng ở chế độ `RA_OFF` để buộc 4 lần đọc xảy ra trước 4 lần ghi. **Không** đưa barrier đó vào CS của chế độ `RA_ON`, vì sẽ tự gây deadlock (endpoint `/internal/test/sandbox-book` phải trả `400` nếu nhận `mode = RA_ON` kèm `use_read_barrier = true`). Dùng cùng workload/delay khác ngoài barrier và ghi rõ phương pháp.
 
 - RA bật (`RA_ON`): kỳ vọng đúng 1 attempt `SUCCESS` cho một `(run_id, resource)` mới, không chồng lấn CS.
 - RA tắt (`RA_OFF`): có thể thấy nhiều attempt cùng `SUCCESS`; barrier baseline cho kịch bản đối chứng xác định.
@@ -117,11 +117,11 @@ FROM sandbox_attempts GROUP BY run_id, mode, showtime_id, seat_id;
 -- Kỳ vọng: RA_ON -> success_n <= 1; RA_OFF (có barrier) -> success_n > 1.
 ```
 
-DB chạy **nội bộ trên laptop 6 (`127.0.0.1:5432` hoặc Docker `127.0.0.1:5433`)** — **không mở cổng `5432` ra mạng LAN và không sửa `pg_hba.conf`**. Duy nhất service trên Laptop 6 (`crates/monitor/src/storage_api.rs`) mở 1 SQLx pool cục bộ với giới hạn **`max_connections = 15`** (phục vụ cả Storage API cho 5 Node lẫn `Live Seat Map`, luôn an toàn dưới mức `max_connections = 100` mặc định của PostgreSQL). 5 Laptop đặt vé **không chứa `DATABASE_URL` hay mật khẩu DB**. Monitor lưu telemetry JSONL riêng, không làm transaction đặt vé phụ thuộc vào bảng log.
+DB chạy **nội bộ trên laptop 5 (`127.0.0.1:5432` hoặc Docker `127.0.0.1:5433`)** — **không mở cổng `5432` ra mạng LAN và không sửa `pg_hba.conf`**. Duy nhất service trên Laptop 5 (`crates/monitor/src/storage_api.rs`) mở 1 SQLx pool cục bộ với giới hạn **`max_connections = 15`** (phục vụ cả Storage API cho 4 Node lẫn `Live Seat Map`, luôn an toàn dưới mức `max_connections = 100` mặc định của PostgreSQL). 4 Laptop đặt vé **không chứa `DATABASE_URL` hay mật khẩu DB**. Monitor lưu telemetry JSONL riêng, không làm transaction đặt vé phụ thuộc vào bảng log.
 
 ## 6. Triển khai song song Docker & PostgreSQL cài sẵn (chuyển máy linh hoạt) + Reset nhanh `< 50ms`
 
-Để 6 thành viên dễ chuyển giao dự án giữa các máy (máy có Docker, máy đã cài sẵn PostgreSQL 15/16/17/18 trên Windows hoặc Laptop 6 RAM 8GB), dùng chung **duy nhất 1 bộ SQL** (`migrations/001_schema.sql`, `002_seed.sql`) cho cả 2 cách chạy — chỉ duy nhất file `.env` trên Laptop 6 cần đổi dòng `DATABASE_URL` (`127.0.0.1:5432` hoặc `127.0.0.1:5433`):
+Để các thành viên dễ chuyển giao dự án giữa các máy (máy có Docker, máy đã cài sẵn PostgreSQL 15/16/17/18 trên Windows hoặc Laptop 5 RAM 8GB), dùng chung **duy nhất 1 bộ SQL** (`migrations/001_schema.sql`, `002_seed.sql`) cho cả 2 cách chạy — chỉ duy nhất file `.env` trên Laptop 5 cần đổi dòng `DATABASE_URL` (`127.0.0.1:5432` hoặc `127.0.0.1:5433`):
 
 - **Cách A — Docker (`docker-compose.yml`, khuyên dùng khi dev & chuyển máy nhanh):**
   - Dùng `postgres:16-alpine` (kéo sẵn image ở nhà để chạy 100% offline), mount `migrations/` vào `/docker-entrypoint-initdb.d/` và chỉ bind `127.0.0.1:${PG_HOST_PORT:-5433}:5432` để `docker compose up -d` tự tạo bảng + seed sẵn dữ liệu.
@@ -129,7 +129,7 @@ DB chạy **nội bộ trên laptop 6 (`127.0.0.1:5432` hoặc Docker `127.0.0.1
   - Dùng `scripts/init-db.ps1` tự động dò `psql.exe` (PostgreSQL 15/16/17/18 kể cả chưa có trong `PATH`), tạo database `cinema` ngay trên `127.0.0.1:5432` và nạp cùng bộ `migrations/`. Không cần chỉnh `postgresql.conf`, `pg_hba.conf` hay mở Firewall `5432`.
 - **Reset DB siêu nhanh (`< 50ms`) giữa các màn demo:**
   - **Không** xóa database hay chạy lại migration lúc bảo vệ; giữ nguyên 4 bảng danh mục (`movies`, `rooms`, `seats`, `showtimes`) để không nhảy ID cố định (`showtime 101`, ghế `A05`).
-  - Khi cả 5 Node đã idle/reset qua `POST /api/demo/reset` (hoặc chạy `scripts/reset-db.ps1`), chỉ thực thi đúng 1 câu lệnh (tùy chọn re-seed 2 ghế mẫu `B03`, `C06`):
+  - Khi cả 4 Node đã idle/reset qua `POST /api/demo/reset` (hoặc chạy `scripts/reset-db.ps1`), chỉ thực thi đúng 1 câu lệnh (tùy chọn re-seed 2 ghế mẫu `B03`, `C06`):
     ```sql
     TRUNCATE TABLE bookings, resource_fencing, sandbox_attempts;
     ```

@@ -1,4 +1,4 @@
-# 08 — Monitoring Dashboard cho laptop 6
+# 08 — Monitoring Dashboard cho laptop 5
 
 ## 1. Bố cục màn hình chính
 
@@ -6,19 +6,19 @@
 ┌─────────────────────────────────────────────────────────────────────┐
 │ DISTRIBUTED CINEMA MONITOR | Run: demo-001 | LIVE | [Resource ▼]    │
 ├─────────────┬──────────────┬─────────────┬─────────────┬──────────────┤
-│ Online 5/5  │ REQUEST 20   │ REPLY 14    │ HELD 1      │ Wait 4       │
+│ Online 4/4  │ REQUEST 12   │ REPLY 9     │ HELD 1      │ Wait 3       │
 ├────────────────────────────────────┬────────────────────────────────┤
-│ NETWORK TOPOLOGY (5 Node full mesh)│ NODE STATUS                    │
-│             N1                     │ ID | Clock | TS | Reply |State│
-│         N5      N2                 │ N1 | ...   | ...| ...   |...  │
-│          N4    N3                  │ Pending / Deferred / IP       │
+│ NETWORK TOPOLOGY (4 Node full mesh)│ NODE STATUS                    │
+│          N1 ─────── N2             │ ID | Clock | TS | Reply |State│
+│          │  \   /   │              │ N1 | ...   | ...| ...   |...  │
+│          N4 ─────── N3             │ Pending / Deferred / IP       │
 ├────────────────────────────────────┴────────────────────────────────┤
 │ CRITICAL SECTION / RESOURCE: SHOW101:A05                            │
-│ N2 [HELD] → N4 [WAIT] → N1 [WAIT] → N5 [WAIT] → N3 [WAIT]           │
+│ N2 [HELD] → N4 [WAIT] → N1 [WAIT] → N3 [WAIT]                       │
 │ (thứ tự ưu tiên quan sát, không phải hàng đợi điều phối)             │
 ├────────────────────────────────────┬────────────────────────────────┤
 │ LIVE EVENT LOG                     │ BOOKING RESULTS / METRICS      │
-│ N1 → N2 REQUEST (5,1)              │ 1 success / 4 waiting          │
+│ N1 → N2 REQUEST (5,1)              │ 1 success / 3 waiting          │
 │ N2 DEFER REPLY N1                  │ Mutual exclusion: Observing   │
 └────────────────────────────────────┴────────────────────────────────┘
 ```
@@ -29,18 +29,18 @@ Có thể tách timeline và test controls thành tab riêng. Thiết kế bố 
 
 | Panel | Thông tin cần hiển thị |
 |---|---|
-| Summary | số Node online, REQUEST/REPLY duy nhất, HELD theo resource, pending, kết quả |
+| Summary | số Node online (`4/4`), REQUEST/REPLY duy nhất, HELD theo resource, pending, kết quả |
 | Live Seat Map (Storage DB + RA) | lưới ghế `A01–E08` của suất chiếu đang chọn: đổi màu realtime `Trống` → `WANTED` (liệt kê các Node đang tranh) → `HELD` (Node giữ CS) → `SOLD` (đẩy ngay qua WebSocket khi `storage_api` commit PostgreSQL nội bộ) |
-| Cluster Connectivity Matrix | bảng kiểm tra kết nối 6 máy: `Monitor ↔ 5 Node` (RTT `/health` + khớp `run_id`), `Storage API ↔ PG 127.0.0.1`, và ma trận full-mesh `5×5` (20 hướng từ `peer_health`) + nút **"Kiểm tra kết nối ngay"** |
-| Topology | 5 Node, IP, trạng thái, mũi tên REQUEST/REPLY theo message ID |
-| Node details | clock, request_ts, active ID, resource, 4 peer, deferred list, last heartbeat |
+| Cluster Connectivity Matrix | bảng kiểm tra kết nối 5 máy: `Monitor ↔ 4 Node` (hiện `CHỜ` khi máy chưa đăng ký, `ALIVE` + RTT `/health` + khớp `run_id` khi đã kết nối), `Storage API ↔ PG 127.0.0.1`, ma trận full-mesh `4×4` (12 hướng từ `peer_health`), nút copy **`📡 IP: <IP_LAN>:8090`** trên thanh trên cùng để 4 laptop kia kết nối vào, và nút **"Check"** |
+| Topology | 4 Node, IP, trạng thái, mũi tên REQUEST/REPLY theo message ID |
+| Node details | clock, request_ts, active ID, resource, 3 peer, deferred list, last heartbeat |
 | Resource explorer | ghế/suất, Node đang giữ, yêu cầu đang chờ, cặp ưu tiên |
 | Event log | loại event, sender/receiver, clock, node_seq, message_id, resource |
-| Sequence diagram | 5 lifeline, nối SEND/RECEIVE theo message_id |
+| Sequence diagram | 4 lifeline, nối SEND/RECEIVE theo message_id |
 | CS timeline | ENTER/EXIT theo request_id và resource, thứ tự nhân quả |
 | Booking results | request_id, Node, ghế, trạng thái, lý do |
 | Metrics | wait time, CS duration, message count, số retry, success/reject/error |
-| Demo Control & Reset | chọn chế độ toàn cụm (**Bản Tiêu chuẩn `STRICT_RA`** vs **Bản Nâng cao `FD_LEASE`**), nút **`⚙️ CS & Lease`** mở popup tự cấu hình `cs_mode` (`AUTO` với `cs_hold_ms` tự nhập từ `0s` chạy thật đến `60s`, hoặc `MANUAL_HOLD` giữ tay kèm nút **`✅ Commit & Thoát CS`** ngay trên thanh trạng thái CS), tự chỉnh `T_lease` (`lease_ttl_ms`) & cấu hình riêng cho từng Node, nút **"🔄 Áp dụng & Reset cụm (New Run ID)"** fan-out `POST /internal/demo/reset` tới 5 Node (không cần tắt mở terminal), export CSV/JSONL |
+| Demo Control & Reset | chọn 3 chế độ thống nhất toàn cụm (**⚡ Tắt RA `RA_OFF`** vs **📘 RA Thường `STRICT_RA`** vs **🛡️ RA + FD/Lease `FD_LEASE`**), nút **`⚙️ CS & Lease`** mở popup tự cấu hình `cs_mode` (`AUTO` với `cs_hold_ms` tự nhập từ `0s` chạy thật đến `60s`, hoặc `MANUAL_HOLD` giữ tay kèm nút **`✅ Commit & Thoát CS`** ngay trên thanh trạng thái CS), tự chỉnh `T_lease` (`lease_ttl_ms`) & cấu hình riêng cho từng Node, nút **"🔄 Áp dụng & Reset cụm (New Run ID)"** fan-out `POST /internal/demo/reset` tới 4 Node (không cần tắt mở terminal), export CSV/JSONL |
 
 ## 3. Màu sắc và tương tác
 
@@ -48,10 +48,10 @@ Xám = RELEASED, vàng = WANTED, xanh lá = HELD, đỏ = offline/lỗi, xanh d�
 
 ## 4. Collector và WebSocket
 
-- Node gửi event bất đồng bộ; Monitor gán `ingest_seq` để phân trang, dedup theo event_id. Lưu JSONL hoặc DB telemetry riêng theo run_id.
-- WebSocket gửi snapshot + delta; client reconnect dùng snapshot và watermark, tránh hiển thị event cũ như event mới.
-- Heartbeat mỗi 1s, sau 3–5s không có heartbeat đánh dấu suspected offline; ping/health riêng để phân biệt Monitor không nhận log với Node thực sự mất kết nối.
-- Monitor tách rõ 2 module độc lập trên Laptop 6 (`:8090`): `collector` nhận telemetry (có thể bật/tắt riêng để test `TC11`) và `storage_api` nối nội bộ PostgreSQL `127.0.0.1` (stateless, không giữ hàng đợi hay khóa điều phối). Laptop 6 tuyệt đối không gửi `REPLY` và không cấp quyền CS.
+- Node gửi event bất đồng bộ; Monitor gán `ingest_seq` để phân trang, dedup theo `event_id`. Lưu JSONL nguyên tử dưới `log_file_lock` (mỗi sự kiện trọn 1 dòng JSON hợp lệ, tránh chồng dòng khi 4 Node gửi song song) theo `run_id`.
+- WebSocket gửi snapshot + delta (xử lý `RecvError::Lagged` bằng `continue` để không bao giờ treo im lặng khi tab lag); client reconnect dùng snapshot và watermark, tránh hiển thị event cũ như event mới. Khi Reset cụm (`POST /api/demo/reset`), Monitor khởi tạo `RunProjection` mới **trước** khi fan-out tới 4 Node để giữ trọn 4 dòng `DEMO_SESSION_RESET`.
+- Heartbeat FD **tắt mặc định ở `STRICT_RA`/`RA_OFF` (`HB: OFF`) và chỉ khởi động khi chuyển sang `FD_LEASE`** (mỗi `1s`, sau `3–5s` không có heartbeat đánh dấu suspected offline, tự bật nút **`💓 HB: ON`** trên Live Event Log với buffer riêng 24 dòng gần nhất để không làm trôi log RA/DB; **không** tự đổi trạng thái `HELD` thành `RELEASED`). Ping `/health` riêng để phân biệt Monitor không nhận log với Node thực sự mất kết nối.
+- Monitor tách rõ 2 module độc lập trên Laptop 5 (`:8090`): `collector` nhận telemetry (có thể bật/tắt riêng để test `TC11`) và `storage_api` nối nội bộ PostgreSQL `127.0.0.1` (stateless, không giữ hàng đợi hay khóa điều phối). Laptop 5 tuyệt đối không gửi `REPLY` và không cấp quyền CS.
 - Có thể dùng synthetic delay 200–500ms cho message hoặc CS trong test mode. Không dùng animation UI làm bằng chứng tốc độ mạng thật.
 
 ## 5. Kiểm chứng loại trừ tương hỗ (thuật toán DAG Happens-Before)
@@ -86,9 +86,9 @@ Không dựa vào thứ tự event đến Monitor hoặc timestamp đồng hồ 
 
 ## 7. Nghiệm thu
 
-- [ ] Monitor nhận event thật từ đủ 5 máy qua LAN.
-- [ ] Panel **Live Seat Map** hiển thị chính xác ghế đổi trạng thái realtime (`Trống` → `WANTED` → `HELD` → `SOLD`) khi 5 máy cùng đặt vé.
-- [ ] Panel **Cluster Connectivity Matrix** hiển thị đúng ma trận `5×5` (20/20 hướng), RTT `/health` và trạng thái `Node ↔ DB` của cả 5 máy.
+- [ ] Monitor nhận event thật từ đủ 4 máy qua LAN.
+- [ ] Panel **Live Seat Map** hiển thị chính xác ghế đổi trạng thái realtime (`Trống` → `WANTED` → `HELD` → `SOLD`) khi 4 máy cùng đặt vé.
+- [ ] Panel **Cluster Connectivity Matrix** hiển thị đúng ma trận `4×4` (12/12 hướng), RTT `/health` và trạng thái `Node ↔ DB` của cả 4 máy.
 - [ ] Filter theo resource, xem cặp ưu tiên và deferred đúng.
 - [ ] Nhận log đảo thứ tự không làm báo vi phạm sai.
 - [ ] Monitor down rồi bật lại: Node vẫn tiếp tục nếu DB còn; Dashboard chỉ rõ khoảng log bị thiếu.

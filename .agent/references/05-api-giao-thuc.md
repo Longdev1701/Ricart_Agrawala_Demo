@@ -15,15 +15,17 @@ JSON UTF-8, HTTP trên LAN. ID yêu cầu và sự kiện dùng UUID. Resource I
 | POST `/api/bookings` | tạo job, trả 202 |
 | GET `/api/booking-requests/{id}` | trạng thái job + progress |
 | GET `/api/bookings?request_id=...` | tra cứu vé theo mã yêu cầu |
-| GET `/api/node/status` | clock, epoch, is_synced, fault_mode, active_fault, active_members, peer health, trạng thái theo resource, local_ra_logs |
+| GET `/api/node/status` | `node_id`, `bind_addr`, `monitor_url`, `cluster_connected`, clock, epoch, is_synced, fault_mode, active_fault, active_members, peer health, trạng thái theo resource, local_ra_logs |
+| POST `/api/cluster/connect` | kết nối từ Booking UI (`{ node_id: 1..4, monitor_url }`): gọi `/internal/cluster/register` lên Laptop 5, đổi `node_id`/`monitor_url` nóng và đồng bộ `peers` mà không cần `.env` |
+| POST `/internal/cluster/sync-peers` | nhận từ Monitor (kèm `INTERNAL_TOKEN`): đồng bộ danh sách IP LAN thực tế của 4 Node để tự ghép Full-Mesh `12/12` |
 | POST `/api/node/fault` | chỉ `DEMO_FAULT_CONTROLS=true`: máy tự bật/tắt sự cố (`NONE`/`DEAD`/`LAG_TIMEOUT`/`PACKET_LOSS`/`PARTITION`) & `trigger_rejoin` |
 | POST `/internal/ra/request` | nhận REQUEST (kèm `epoch`), trả 202 ACK |
 | POST `/internal/ra/reply` | nhận REPLY (kèm `epoch`), trả 202 ACK |
-| POST `/internal/fd/heartbeat` | chế độ `FD_LEASE`: trao đổi heartbeat (`1s`/lần) phát hiện peer chết |
-| POST `/internal/fd/epoch-propose` | chế độ `FD_LEASE`: bỏ phiếu đa số ($\ge 3/5$) tăng `epoch` loại peer chết |
+| POST `/internal/fd/heartbeat` | chỉ chạy ở chế độ `FD_LEASE`: trao đổi heartbeat (`1s`/lần) phát hiện peer chết |
+| POST `/internal/fd/epoch-propose` | chế độ `FD_LEASE`: bỏ phiếu đa số ($\ge 3/4$) tăng `epoch` loại peer chết |
 | POST `/internal/fd/join` | chế độ `FD_LEASE`: nút hồi sinh (`is_synced=false`) gửi `JOIN(node_id)` xin tái gia nhập động |
 | POST `/internal/fd/join-ack` | chế độ `FD_LEASE`: nút sống trả `JOIN_ACK(sender_id, epoch, clock, active_nodes)` (kèm gửi bù `REQUEST` nếu đang `WANTED`) |
-| POST `/internal/demo/reset` | nhận từ Monitor (kèm `INTERNAL_TOKEN`): đổi `run_id`, `fault_mode` và reset sạch RAM không cần tắt mở terminal |
+| POST `/internal/demo/reset` | nhận từ Monitor (kèm `INTERNAL_TOKEN`): đổi `run_id`, `fault_mode` (`RA_OFF`/`STRICT_RA`/`FD_LEASE`) và reset sạch RAM không cần tắt mở terminal |
 | POST `/internal/test/prepare` | chỉ `TEST_MODE=true`, cấu hình `fault_mode`, delay, `lease_ttl_ms`, barrier và sandbox mode |
 | POST `/internal/test/start` | chỉ `TEST_MODE=true`, phát job thử nghiệm hoặc mở khóa barrier |
 | POST `/internal/test/sandbox-book` | chỉ `TEST_MODE=true`, tạo attempt đối chứng trên `sandbox_attempts` |
@@ -44,7 +46,7 @@ Ví dụ POST booking:
 {"request_id":"f7e28853-2fb1-4ced-b402-cdcbd9dc0001","status":"QUEUED","node_id":1}
 ```
 
-Status API trả `QUEUED`, `WAITING`, `BLOCKED`, `PROCESSING`, `SUCCESS`, `SEAT_TAKEN`, `FAILED`. BLOCKED không phải trạng thái RA mới và không nhất thiết là kết quả cuối; vẫn WANTED. Kèm `replies_received`, `replies_expected=4`, `pending_peers`, `request_ts`, `resource`, `ticket` nếu thành công, `error_code` nếu lỗi. Poll 300–500ms khi pending, 2–3s cho sơ đồ ghế. Giá lấy từ database, không tin giá frontend gửi.
+Status API trả `QUEUED`, `WAITING`, `BLOCKED`, `PROCESSING`, `SUCCESS`, `SEAT_TAKEN`, `FAILED`. BLOCKED không phải trạng thái RA mới và không nhất thiết là kết quả cuối; vẫn WANTED. Kèm `replies_received`, `replies_expected=3`, `pending_peers`, `request_ts`, `resource`, `ticket` nếu thành công, `error_code` nếu lỗi. Poll 300–500ms khi pending, 2–3s cho sơ đồ ghế. Giá lấy từ database, không tin giá frontend gửi.
 
 ## 3. Message REQUEST
 
@@ -64,7 +66,7 @@ Status API trả `QUEUED`, `WAITING`, `BLOCKED`, `PROCESSING`, `SUCCESS`, `SEAT_
 }
 ```
 
-Một REQUEST cho mỗi peer (gồm 4 gói riêng với `message_id` riêng cho từng peer đích). Theo quy ước broadcast logic thống nhất, cả 4 gói REQUEST của cùng một yêu cầu đều mang chung `request_ts` và `clock = request_ts`. Retry giữ nguyên toàn bộ message đã tạo. `message_id` trong ví dụ viết dễ đọc; khi triển khai dùng UUID hoặc ID xác định duy nhất.
+Một REQUEST cho mỗi peer (gồm 3 gói riêng với `message_id` riêng cho từng peer đích). Theo quy ước broadcast logic thống nhất, cả 3 gói REQUEST của cùng một yêu cầu đều mang chung `request_ts` và `clock = request_ts`. Retry giữ nguyên toàn bộ message đã tạo. `message_id` trong ví dụ viết dễ đọc; khi triển khai dùng UUID hoặc ID xác định duy nhất.
 
 ## 4. Message REPLY
 
@@ -86,25 +88,27 @@ Một REQUEST cho mỗi peer (gồm 4 gói riêng với `message_id` riêng cho 
 
 REPLY không chứa quyết định từ Monitor. Reject run_id sai, sender không phải peer, receiver sai, trường không hợp lệ. Message của request cũ không làm pending của request mới giảm. Duplicate hợp lệ trả ACK, không tăng số quyền. HTTP 2xx từ REQUEST endpoint không được tính là REPLY.
 
-## 5. API Monitor & Storage Gateway (`8090` trên Laptop 6)
+## 5. API Monitor & Storage Gateway (`8090` trên Laptop 5)
 
 | Method + path | Chức năng |
 |---|---|
 | GET `/health` | tình trạng collector + kết nối PostgreSQL cục bộ `127.0.0.1` |
 | POST `/internal/events` | nhận một event hoặc batch (bật/tắt riêng qua `ingest-toggle` khi test `TC11`) |
-| GET `/internal/storage/movies` & `/showtimes` & `/showtimes/{id}/seats` | **Storage Gateway:** 5 Node đọc phim/suất chiếu/ghế (không mở cổng `5432` ra LAN) |
+| GET `/internal/storage/movies` & `/showtimes` & `/showtimes/{id}/seats` | **Storage Gateway:** 4 Node đọc phim/suất chiếu/ghế (không mở cổng `5432` ra LAN) |
 | POST `/internal/storage/bookings` & GET `/internal/storage/bookings?request_id=...` | **Storage Gateway (stateless, không khóa điều phối):** Node gọi **sau khi đã `HELD`** kèm `node_id`, `request_id`, `epoch`, `request_ts`, `fencing_token` |
-| POST `/internal/storage/sandbox-book` | chỉ `TEST_MODE=true`: ghi `sandbox_attempts` (`RA_ON`/`RA_OFF`) |
+| POST `/internal/storage/sandbox-book` | chỉ `TEST_MODE=true` hoặc `RA_OFF`: ghi `sandbox_attempts` (`RA_ON`/`RA_OFF`) |
 | POST `/internal/monitor/ingest-toggle` | tùy chọn `TC11`: bật/tắt riêng thu thập telemetry mà vẫn giữ `storage_api` chạy |
 | GET `/api/snapshot?run_id=...` | trạng thái quan sát hiện tại, watermark |
-| GET `/api/movies` & `/api/showtimes?movie_id=...` | đọc phim/suất chiếu cho Dashboard Laptop 6 |
+| GET `/api/movies` & `/api/showtimes?movie_id=...` | đọc phim/suất chiếu cho Dashboard Laptop 5 |
 | GET `/api/showtimes/{id}/live-seats?run_id=...` | sơ đồ ghế realtime (ghép `AVAILABLE`/`SOLD` từ DB + `WANTED`/`HELD` từ telemetry) |
-| GET `/api/cluster/connectivity` | trả trạng thái kết nối 6 máy (`Monitor↔Node`, `Storage↔PG`, ma trận full-mesh `5×5`) |
-| POST `/api/cluster/connectivity/check` | chủ động probe `/health` tới cả 5 Node ngay lập tức và trả kết quả mới |
+| GET `/api/cluster/info` | tự dò và trả IP LAN của Laptop 5 (`lan_urls`), `run_id` và `registered_nodes` để hiển thị nút copy IP trên Monitor Dashboard |
+| POST `/internal/cluster/register` | nhận đăng ký từ Laptop 1–4 (`{ node_id, port }`, kèm `INTERNAL_TOKEN`): tự trích IP LAN thật từ TCP socket (`ConnectInfo`), lưu vào danh bạ cụm và đẩy `POST /internal/cluster/sync-peers` cho các Node khác |
+| GET `/api/cluster/connectivity` | trả trạng thái kết nối 5 máy (`Monitor↔Node`, `Storage↔PG`, ma trận full-mesh `4×4`) |
+| POST `/api/cluster/connectivity/check` | chủ động probe `/health` tới cả 4 Node ngay lập tức và trả kết quả mới |
 | GET `/api/events?run_id=...&after=...` | log phân trang |
 | GET `/api/metrics?run_id=...` | số liệu theo kịch bản/resource |
 | WS `/ws/events` | snapshot/delta (đẩy ngay thay đổi `Live Seat Map`), reconnect lấy snapshot mới |
-| POST `/api/demo/reset` | chọn `fault_mode` (`STRICT_RA`/`FD_LEASE`) + tham số demo → fan-out `POST /internal/demo/reset` tới 5 Node + `TRUNCATE` DB demo khi idle |
+| POST `/api/demo/reset` | chọn `fault_mode` (`RA_OFF`/`STRICT_RA`/`FD_LEASE`) + tham số demo → fan-out `POST /internal/demo/reset` tới 4 Node + `TRUNCATE` DB demo khi idle |
 | POST `/api/test-runs` | tùy chọn: khởi tạo kịch bản test |
 
 Event ví dụ:
@@ -118,7 +122,7 @@ Event ví dụ:
   "message_id": "m-reply-n2-n1-001",
   "resource": {"showtime_id": 101, "seat_id": 5},
   "local_time": "2026-01-01T10:00:00Z",
-  "data": {"received": 2, "expected": 4}
+  "data": {"received": 2, "expected": 3}
 }
 ```
 
@@ -151,7 +155,7 @@ Event ví dụ:
   }
 }
 ```
-*(hoặc `{"run_id": "test-tc06-001", "action": "RELEASE_BARRIER"}` để thả đồng loạt các gói `REQUEST` đang bị giữ ở barrier sau khi cả 5 Node đã báo `WANTED` cùng timestamp).*
+*(hoặc `{"run_id": "test-tc06-001", "action": "RELEASE_BARRIER"}` để thả đồng loạt các gói `REQUEST` đang bị giữ ở barrier sau khi cả 4 Node đã báo `WANTED` cùng timestamp).*
 
 `POST /internal/test/sandbox-book` — chạy thử nghiệm đối chứng trên bảng `sandbox_attempts`:
 ```json
@@ -203,16 +207,16 @@ Event ví dụ:
     }
   ],
   "mesh_matrix": {
-    "1": {"2": true, "3": true, "4": true, "5": true}
+    "1": {"2": true, "3": true, "4": true}
   },
-  "mesh_ok_links": 20,
-  "mesh_total_links": 20
+  "mesh_ok_links": 12,
+  "mesh_total_links": 12
 }
 ```
 
 ## 5.3. Schema Điều khiển Demo 2 tầng (Monitor Reset & Node Tự gây sự cố)
 
-`POST /api/demo/reset` (trên Monitor `:8090` → fan-out `POST /internal/demo/reset` tới 5 Node):
+`POST /api/demo/reset` (trên Monitor `:8090` → fan-out `POST /internal/demo/reset` tới 4 Node):
 ```json
 {
   "new_run_id": "demo-002",
@@ -225,7 +229,7 @@ Event ví dụ:
   "clear_showtime_id": 101
 }
 ```
-- Mỗi Node nhận `POST /internal/demo/reset` (xác thực `INTERNAL_TOKEN`): hủy các fault giả lập đang bật, đặt lại `run_id = new_run_id`, `fault_mode`, `clock = 0`, `epoch = 1`, `active_members = [1,2,3,4,5]`, `is_synced = true`, áp dụng `cs_mode`/`cs_hold_ms`/`lease_ttl_ms`, xóa sạch `EngineState` / `DecisionCache` / `JobStore` in-memory và phát event `DEMO_SESSION_RESET`.
+- Mỗi Node nhận `POST /internal/demo/reset` (xác thực `INTERNAL_TOKEN`): hủy các fault giả lập đang bật, đặt lại `run_id = new_run_id`, `fault_mode`, `clock = 0`, `epoch = 1`, `active_members = [1,2,3,4]`, `is_synced = true`, áp dụng `cs_mode`/`cs_hold_ms`/`lease_ttl_ms`, xóa sạch `EngineState` / `DecisionCache` / `JobStore` in-memory và phát event `DEMO_SESSION_RESET`.
 
 `POST /api/demo/cs-config` (trên Monitor `:8090` → fan-out `POST /internal/demo/cs-config`) và `POST /api/node/cs/config` / `POST /api/node/cs/release` (cục bộ trên từng Node `:8080`, chỉ mở khi `DEMO_FAULT_CONTROLS=true`):
 ```json
@@ -253,7 +257,7 @@ Event ví dụ:
   - `"DEAD"`: middleware chặn toàn bộ `/internal/ra/*` & `/internal/fd/*`, ngừng gửi `HEARTBEAT`, xóa `deferred_queue` trong RAM (mô phỏng crash thật tại đúng trạng thái hiện tại `RELEASED` / `WANTED` / `HELD`).
   - `"LAG_TIMEOUT"`: trễ gói gửi/nhận theo `delay_ms` (vd `4000ms` > `T_suspect` để tạo False Positive Lag).
   - `"PACKET_LOSS"`: drop ngẫu nhiên theo `drop_rate` (vd `0.3`).
-  - `"PARTITION"`: chặn giao tiếp hai chiều với các peer trong `blocked_peers` (vd `[1,2,3]` hoặc `[4,5]`).
+  - `"PARTITION"`: chặn giao tiếp hai chiều với các peer trong `blocked_peers` (vd `[1,2,3]` đối với Node 4 ở Partition `3–1`, hoặc `[3,4]` ở Partition `2–2`).
   - `"NONE"` kèm `"trigger_rejoin": true`: tắt sự cố cục bộ; ở chế độ `FD_LEASE` tự động chạy quy trình **Dynamic Re-join 4 bước** (`is_synced = false` → gửi `JOIN(k)` → các Node sống + Monitor ghi log & cập nhật lại mẫu số `REPLY` cần theo `len(active_nodes) - 1`); ở chế độ `STRICT_RA` trả cảnh báo `409 REJOIN_NOT_ALLOWED_IN_STRICT_RA` nếu trước đó máy đã `DEAD` mất state.
 
 ## 6. Lỗi và versioning

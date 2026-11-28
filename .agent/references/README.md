@@ -2,7 +2,7 @@
 
 **Đề tài:** Xây dựng hệ thống đặt vé xem phim phân tán sử dụng thuật toán Ricart–Agrawala trên nền tảng Rust.
 
-**Mục tiêu:** triển khai thực tế trên 6 laptop trong cùng mạng LAN; 5 laptop là các Node ngang hàng thực hiện đặt vé, laptop 6 giám sát thuật toán. Không có máy chủ điều phối quyền truy cập miền găng.
+**Mục tiêu:** triển khai thực tế trên 5 laptop trong cùng mạng LAN; 4 laptop là các Node ngang hàng thực hiện đặt vé, laptop 5 giám sát thuật toán. Không có máy chủ điều phối quyền truy cập miền găng.
 
 ## Quyết định thiết kế (đề xuất để nhóm thống nhất)
 
@@ -10,13 +10,13 @@
 |---|---|
 | Backend | Rust, Axum, Tokio, Reqwest, Serde, SQLx |
 | Frontend | React, TypeScript, Vite, Tailwind CSS |
-| Giao tiếp Node | HTTP/JSON trên TCP, full mesh 5 Node |
-| Monitor & Storage | Rust service `:8090` trên Laptop 6 tách 2 module: `storage_api` nối nội bộ PostgreSQL `127.0.0.1` (stateless, không khóa điều phối) & `collector` (WebSocket, `Live Seat Map`, `Connectivity Matrix`, Demo Reset) |
-| Dữ liệu | PostgreSQL nội bộ trên Laptop 6 (`127.0.0.1:5432` hoặc Docker `:5433`, **không mở cổng `5432` ra LAN**); không điều phối thuật toán |
+| Giao tiếp Node | HTTP/JSON trên TCP, full mesh 4 Node (12 hướng) |
+| Monitor & Storage | Rust service `:8090` trên Laptop 5 tách 2 module: `storage_api` nối nội bộ PostgreSQL `127.0.0.1` (stateless, không khóa điều phối) & `collector` (WebSocket, `Live Seat Map`, `Connectivity Matrix 4×4`, Demo Reset) |
+| Dữ liệu | PostgreSQL nội bộ trên Laptop 5 (`127.0.0.1:5432` hoặc Docker `:5433`, **không mở cổng `5432` ra LAN**); không điều phối thuật toán |
 | Phạm vi khóa | Một ghế của một suất chiếu: `(showtime_id, seat_id)` |
-| Chế độ thuật toán | 2 chế độ đối chứng: `STRICT_RA` (cố định 5 Node, đòi `4/4 REPLY`) & `FD_LEASE` (Timeout + Heartbeat FD + Majority Epoch `>=3/5` + CS Lease + Fencing + Dynamic Re-join 4 bước); Monitor không có quyền `REPLY` |
-| Nghiệp vụ & UI | Mỗi yêu cầu đặt 1 ghế, không thanh toán thật; UI `100vh` không cuộn trang, có `LocalRaLog` & `LocalFaultControls` trên từng Node |
-| Triển khai | Chạy trực tiếp trên 6 laptop LAN; chế độ Dev 5 Node localhost (`8081–8085`) + Docker Postgres tùy chọn |
+| Chế độ thuật toán | 3 chế độ thống nhất (**mặc định khởi động `STRICT_RA` tắt Heartbeat**): `RA_OFF` (Sandbox đối chứng `TC17`), `STRICT_RA` (cố định 4 Node, đòi `3/3 REPLY`, không Heartbeat) & `FD_LEASE` (chỉ bật Heartbeat FD trong chế độ này + Majority Epoch `>=3/4` + CS Lease + Fencing + Dynamic Re-join 4 bước); Monitor không có quyền `REPLY` |
+| Nghiệp vụ & UI | Mỗi yêu cầu đặt 1 ghế, không thanh toán thật; UI `100vh` không cuộn trang, có `LocalRaLog`, `LocalFaultControls` và hộp thoại `🔗 Kết nối Monitor` tự ghép LAN trên Web |
+| Triển khai | 5 laptop tải cùng 1 repo về chạy trực tiếp (`cargo run -p monitor --release` & `cargo run -p node --release`, tự ghép Full-Mesh `12/12` ngay trên Web không cần `.env`), kèm tùy chọn `.env` tĩnh (`gen-env.ps1`) và chế độ Dev 1 máy (`run-local-cluster.ps1`) |
 
 Các IP, port, thời gian chờ và lịch triển khai trong bộ tài liệu là giá trị đề xuất, không phải thông số đã xác minh trên máy của nhóm.
 
@@ -30,9 +30,9 @@ Các IP, port, thời gian chờ và lịch triển khai trong bộ tài liệu 
 | [04-backend-rust.md](04-backend-rust.md) | Cargo workspace, module, đồng thời, xử lý lỗi |
 | [05-api-giao-thuc.md](05-api-giao-thuc.md) | REST, REQUEST/REPLY, event schema, WebSocket |
 | [06-co-so-du-lieu.md](06-co-so-du-lieu.md) | Schema SQL, transaction, dữ liệu seed, sandbox |
-| [07-giao-dien-booking.md](07-giao-dien-booking.md) | Giao diện 5 laptop đặt vé |
+| [07-giao-dien-booking.md](07-giao-dien-booking.md) | Giao diện 4 laptop đặt vé |
 | [08-monitor-dashboard.md](08-monitor-dashboard.md) | Dashboard, sơ đồ mạng, log, timeline, kiểm chứng |
-| [09-trien-khai-lan.md](09-trien-khai-lan.md) | Cài đặt, IP, firewall, chạy 6 máy, khắc phục lỗi |
+| [09-trien-khai-lan.md](09-trien-khai-lan.md) | Cài đặt, IP, firewall, chạy 5 máy, khắc phục lỗi |
 | [10-kiem-thu.md](10-kiem-thu.md) | Test case, kiểm thử lỗi mạng, đo hiệu năng |
 | [11-lo-trinh-phan-cong.md](11-lo-trinh-phan-cong.md) | Kế hoạch 4 tuần, phân công 6 người, checklist |
 | [12-demo-bao-ve.md](12-demo-bao-ve.md) | Kịch bản trình chiếu, câu hỏi phản biện |
