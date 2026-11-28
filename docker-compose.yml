@@ -1,0 +1,23 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: distributed-cinema-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-cinema}
+      POSTGRES_USER: ${POSTGRES_USER:-cinema_app}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-cinema_local_dev}
+    ports:
+      # Bound strictly to 127.0.0.1 — NEVER exposed to LAN (port 5432 stays closed on LAN!)
+      - "127.0.0.1:${PG_HOST_PORT:-5433}:5432"
+    volumes:
+      - cinema_pg_data:/var/lib/postgresql/data
+      - ./migrations:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-cinema_app} -d ${POSTGRES_DB:-cinema}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  cinema_pg_data:
