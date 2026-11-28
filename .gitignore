@@ -1,0 +1,30 @@
+# Environment & secrets (NEVER commit real tokens or DB passwords)
+.env
+.env.*
+!.env.example
+configs/*.local.toml
+
+# Rust / Cargo build outputs
+target/
+**/*.rs.bk
+
+# Frontend (Node / Vite / TypeScript)
+node_modules/
+dist/
+build/
+.vite/
+
+# Logs, test artifacts & runtime spools
+*.log
+logs/
+spool/
+exports/*.csv
+exports/*.jsonl
+
+# OS & Editor junk
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/*
+!.vscode/extensions.json
+.idea/
