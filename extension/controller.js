@@ -513,9 +513,17 @@
 
   // ==================== ACTIONS ====================
 
+  function isBookingParticipant(p) {
+    if (!p) return false;
+    if (p.role === "CONTROLLER") return false;
+    if (/Monitor|Storage Gateway/i.test(p.node_label || "")) return false;
+    if (p.role === "NODE" && p.node_id == null) return false;
+    return true;
+  }
+
   function getSelectedParticipants() {
     if (state.mode === "LAN") {
-      const nodes = state.lanPeers.filter((p) => p.role !== "CONTROLLER");
+      const nodes = state.lanPeers.filter(isBookingParticipant);
       return nodes.filter((p) => !state.uncheckedKeys.has(p.client_id));
     }
     return state.localTabs.filter((t) => !state.uncheckedKeys.has(`tab-${t.tabId}`));
@@ -813,7 +821,7 @@
     const tbody = $("peers-tbody");
     const items =
       state.mode === "LAN"
-        ? state.lanPeers.filter((p) => p.role !== "CONTROLLER")
+        ? state.lanPeers.filter(isBookingParticipant)
         : state.localTabs;
     $("peer-count").textContent = String(items.length);
 

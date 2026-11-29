@@ -333,13 +333,16 @@
   async function detectRoleAndInit() {
     const title = document.title || "";
     const hasSeatGrid = Boolean(document.querySelector(".seat-grid"));
-    if (title.includes("Booking Client") || hasSeatGrid) {
-      state.role = "NODE";
-      state.activated = true;
-    } else if (title.includes("Monitor")) {
+    const isMonitorPage =
+      /Monitor|Storage Gateway/i.test(title) ||
+      Boolean(document.querySelector(".monitor-shell, .topo-svg"));
+    if (isMonitorPage) {
       state.role = "CONTROLLER";
       state.activated = true;
       state.hubUrl = normalizeHubWsUrl(window.location.origin);
+    } else if (title.includes("Booking Client") || hasSeatGrid) {
+      state.role = "NODE";
+      state.activated = true;
     } else {
       // Lightweight probe only on localhost / LAN ports 8080..8095
       const port = Number(window.location.port || 0);
