@@ -62,15 +62,44 @@ async function saveSettings(patch) {
   return next;
 }
 
+function bgLog(...args) {
+  console.log("[RA-SYNC][BG]", ...args);
+}
+
+function isInjectableUrl(url) {
+  return typeof url === "string" && /^https?:\/\//i.test(url);
+}
+
+async function sendMessageWithAutoInject(tabId, url, message) {
+  try {
+    return await chrome.tabs.sendMessage(tabId, message);
+  } catch (firstErr) {
+    if (!isInjectableUrl(url) || !chrome.scripting) {
+      throw firstErr;
+    }
+    bgLog(`Auto-injecting content script into tab #${tabId} (${url})`);
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      files: ["precision-timer.js", "content.js"],
+    });
+    // Wait briefly for content.js detectRoleAndInit() to register message listener
+    await new Promise((r) => setTimeout(r, 120));
+    return await chrome.tabs.sendMessage(tabId, message);
+  }
+}
+
 async function discoverLocalTabs() {
   const tabs = await chrome.tabs.query({ url: ["http://*/*", "https://*/*"] });
   const results = await Promise.all(
     tabs.map(async (tab) => {
-      if (!tab.id) return null;
+      if (!tab.id || !isInjectableUrl(tab.url)) return null;
+      const looksLikeCinema =
+        /Distributed Cinema|Booking Client|Monitor/i.test(tab.title || "") ||
+        /:808\d|:809[0-5]/i.test(tab.url || "");
       try {
-        const info = await chrome.tabs.sendMessage(tab.id, {
-          type: "GET_TAB_INFO",
-        });
+        const info = looksLikeCinema
+          ? await sendMessageWithAutoInject(tab.id, tab.url, { type: "GET_TAB_INFO" })
+          : await chrome.tabs.sendMessage(tab.id, { type: "GET_TAB_INFO" });
         if (!info || !info.ok) return null;
         return {
           tabId: tab.id,
@@ -85,7 +114,7 @@ async function discoverLocalTabs() {
       }
     })
   );
-  return results
+  const found = results
     .filter(Boolean)
     .filter((t) => t.role === "NODE" || t.role === "CONTROLLER" || t.activated)
     .sort((a, b) => {
@@ -94,6 +123,8 @@ async function discoverLocalTabs() {
       if (na !== nb) return na - nb;
       return a.tabId - b.tabId;
     });
+  bgLog(`discoverLocalTabs -> found ${found.length} tab(s)`, found.map((t) => `#${t.tabId}(${t.role}/N${t.nodeId ?? "?"})`));
+  return found;
 }
 
 async function openOrFocusController() {
@@ -146,6 +177,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     return true;
   }
 
+  if (msg.type === "ENSURE_TAB_MESSAGE") {
+    (async () => {
+      try {
+        const tab = await chrome.tabs.get(msg.tabId);
+        const resp = await sendMessageWithAutoInject(tab.id, tab.url, msg.payload);
+        sendResponse({ ok: true, data: resp });
+      } catch (e) {
+        bgLog("ENSURE_TAB_MESSAGE failed:", e);
+        sendResponse({ ok: false, error: String(e) });
+      }
+    })();
+    return true;
+  }
+
   if (msg.type === "DISCOVER_LOCAL_TABS") {
     discoverLocalTabs().then((tabs) => sendResponse({ ok: true, tabs }));
     return true;
@@ -177,9 +222,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       const targetTabIds = targetTabs.map((t) => t.tabId);
       if (targetTabIds.length === 0) {
+        bgLog("LOCAL_MULTI_TAB_FIRE aborted: NO_TARGET_TABS");
         sendResponse({ ok: false, error: "NO_TARGET_TABS" });
         return;
       }
+      bgLog(`LOCAL_MULTI_TAB_FIRE -> ${targetTabIds.length} tab(s)`, targetTabIds, "seats:", msg.seatLabels, "delayMs:", msg.delayMs);
 
       const issuedEpochMs = performance.timeOrigin + performance.now();
       let fireAtEpochMs;

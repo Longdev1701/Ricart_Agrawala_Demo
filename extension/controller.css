@@ -479,3 +479,43 @@ h2 {
   color: #a16207;
   font-weight: 600;
 }
+
+.activity-log {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  max-height: 170px;
+  overflow-y: auto;
+  background: #fafafa;
+  border: 1px solid #e4e4e7;
+  border-radius: 7px;
+  padding: 6px 8px;
+  font-size: 11px;
+}
+
+.log-line {
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  border-bottom: 1px dashed #e4e4e7;
+  padding-bottom: 2px;
+}
+
+.log-line:last-child {
+  border-bottom: none;
+}
+
+.log-ts {
+  color: #71717a;
+  flex-shrink: 0;
+}
+
+.log-tag {
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.log-tag.ok { color: #15803d; }
+.log-tag.warn { color: #a16207; }
+.log-tag.err { color: #b91c1c; }
+.log-tag.info { color: #27272a; }

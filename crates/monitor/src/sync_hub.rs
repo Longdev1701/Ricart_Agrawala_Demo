@@ -12,6 +12,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
+use tracing::info;
 use uuid::Uuid;
 
 /// Pure testing utility for browser extensions to synchronize UI clicks across LAN machines.
@@ -250,8 +251,18 @@ async fn handle_sync_socket(socket: WebSocket, state: Arc<MonitorState>) {
                                     connected_at_ms: prev_connected,
                                     last_seen_ms: now_ms,
                                 };
-                                registered_client_id = Some(cid);
+                                let is_new = registered_client_id.is_none();
+                                let peer_role = peer.role.clone();
+                                let peer_nid = peer.node_id;
+                                let peer_lbl = peer.node_label.clone();
+                                registered_client_id = Some(cid.clone());
                                 let peers = state.sync_hub.upsert_peer(peer);
+                                if is_new {
+                                    info!(
+                                        "[SYNC-HUB] Peer connected: cid={} role={} node={:?} label='{}' (total={})",
+                                        cid, peer_role, peer_nid, peer_lbl, peers.len()
+                                    );
+                                }
                                 state.sync_hub.broadcast(&json!({
                                     "type": "peers",
                                     "server_mono_us": recv_us,
@@ -296,6 +307,14 @@ async fn handle_sync_socket(socket: WebSocket, state: Arc<MonitorState>) {
                                     .map(|s| s.to_string())
                                     .unwrap_or_else(|| Uuid::new_v4().to_string());
 
+                                info!(
+                                    "[SYNC-HUB] schedule_fire id={} delay={}ms method={} seats={} targets={}",
+                                    fire_id,
+                                    delay_ms.round() as u64,
+                                    val.get("trigger_method").and_then(|v| v.as_str()).unwrap_or("DOM_CLICK"),
+                                    val.get("seat_labels").cloned().unwrap_or_else(|| json!([])),
+                                    val.get("target_node_ids").cloned().unwrap_or(serde_json::Value::Null),
+                                );
                                 state.sync_hub.broadcast(&json!({
                                     "type": "fire_command",
                                     "fire_id": fire_id,
@@ -348,6 +367,10 @@ async fn handle_sync_socket(socket: WebSocket, state: Arc<MonitorState>) {
                                 }
                             }
                             "cancel_fire" => {
+                                info!(
+                                    "[SYNC-HUB] cancel_fire id={}",
+                                    val.get("fire_id").and_then(|v| v.as_str()).unwrap_or("all"),
+                                );
                                 state.sync_hub.broadcast(&json!({
                                     "type": "cancel_fire",
                                     "fire_id": val.get("fire_id").cloned().unwrap_or(Value::Null),
@@ -359,6 +382,13 @@ async fn handle_sync_socket(socket: WebSocket, state: Arc<MonitorState>) {
                                     Value::Object(m) => m,
                                     _ => continue,
                                 };
+                                info!(
+                                    "[SYNC-HUB] fire_report id={} node={:?} outcome={} ts={:?}",
+                                    obj.get("fire_id").and_then(|v| v.as_str()).unwrap_or("-"),
+                                    obj.get("node_id").and_then(|v| v.as_u64()),
+                                    obj.get("outcome").and_then(|v| v.as_str()).unwrap_or("-"),
+                                    obj.get("request_ts").and_then(|v| v.as_u64()),
+                                );
                                 obj.insert("server_recv_us".into(), json!(recv_us));
                                 obj.insert("server_recv_ms".into(), json!(recv_us as f64 / 1000.0));
                                 state.sync_hub.broadcast(&Value::Object(obj));
@@ -380,6 +410,11 @@ async fn handle_sync_socket(socket: WebSocket, state: Arc<MonitorState>) {
 
     if let Some(cid) = registered_client_id {
         let peers = state.sync_hub.remove_peer(&cid);
+        info!(
+            "[SYNC-HUB] Peer disconnected: cid={} (remaining={})",
+            cid,
+            peers.len()
+        );
         let now_u = state.sync_hub.now_mono_us();
         state.sync_hub.broadcast(&json!({
             "type": "peers",

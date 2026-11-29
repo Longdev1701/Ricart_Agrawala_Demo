@@ -59,7 +59,7 @@
     const dl = $("popup-seat-list");
     if (!dl) return;
     const opts = [];
-    for (const r of ["A", "B", "C", "D"]) {
+    for (const r of ["A", "B", "C", "D", "E"]) {
       for (let c = 1; c <= 8; c += 1) {
         opts.push(`<option value="${r}${String(c).padStart(2, "0")}"></option>`);
       }
@@ -67,24 +67,38 @@
     dl.innerHTML = opts.join("");
   }
 
+  async function sendToActiveTab(payload) {
+    if (!activeTabId) throw new Error("NO_ACTIVE_TAB");
+    const resp = await chrome.runtime.sendMessage({
+      type: "ENSURE_TAB_MESSAGE",
+      tabId: activeTabId,
+      payload,
+    });
+    if (!resp || !resp.ok) {
+      throw new Error((resp && resp.error) || "SEND_FAILED");
+    }
+    return resp.data;
+  }
+
   async function inspectActiveTab() {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
     if (!tab || !tab.id) {
       roleBadge.textContent = "N/A";
-      tabStatus.textContent = "—";
+      tabStatus.textContent = "-";
       return;
     }
     activeTabId = tab.id;
     try {
-      const info = await chrome.tabs.sendMessage(tab.id, { type: "GET_TAB_INFO" });
+      const info = await sendToActiveTab({ type: "GET_TAB_INFO" });
       if (!info || !info.ok) throw new Error("NO_SCRIPT");
+      console.log("[RA-SYNC][POPUP] Active tab info:", info);
       if (info.role === "NODE") {
         roleBadge.textContent = `N${info.nodeId ?? "?"}`;
         tabStatus.textContent = info.wsStatus === "CONNECTED" ? "ONLINE" : "LOCAL";
         const syncTxt = info.clockSync
           ? `RTT ${info.clockSync.minRttMs.toFixed(2)}ms`
           : `Tick ${Number(info.clockResMs || 0.1).toFixed(3)}ms`;
-        tabMeta.textContent = `${info.nodeLabel || "Node"} | ${info.faultMode || "—"} | ${syncTxt}`;
+        tabMeta.textContent = `${info.nodeLabel || "Node"} | ${info.faultMode || "-"} | ${syncTxt}`;
       } else if (info.role === "CONTROLLER") {
         roleBadge.textContent = "L5";
         tabStatus.textContent = info.wsStatus === "CONNECTED" ? "ONLINE" : "LOCAL";
@@ -94,10 +108,11 @@
         tabStatus.textContent = info.activated ? "ACTIVE" : "OFF";
         tabMeta.textContent = info.customSelector || "Chưa chọn nút";
       }
-    } catch {
+    } catch (e) {
+      console.warn("[RA-SYNC][POPUP] inspectActiveTab failed:", e);
       roleBadge.textContent = "N/A";
       tabStatus.textContent = "Trang nội bộ";
-      tabMeta.textContent = "Mở trang Booking hoặc mở Bảng điều khiển";
+      tabMeta.textContent = "Mở trang Booking (http://...) hoặc mở Bảng điều khiển";
     }
   }
 
@@ -138,19 +153,21 @@
   $("btn-toggle-hud").addEventListener("click", async () => {
     if (!activeTabId) return;
     try {
-      await chrome.tabs.sendMessage(activeTabId, { type: "TOGGLE_HUD" });
+      await sendToActiveTab({ type: "TOGGLE_HUD" });
       window.close();
-    } catch {
-      quickMsg.textContent = "Không chạy được trên trang chrome://";
+    } catch (e) {
+      console.warn("[RA-SYNC][POPUP] TOGGLE_HUD error:", e);
+      quickMsg.textContent = "Mở trang http:// (không chạy trên chrome://)";
     }
   });
 
   $("btn-pick-el").addEventListener("click", async () => {
     if (!activeTabId) return;
     try {
-      await chrome.tabs.sendMessage(activeTabId, { type: "START_PICKER" });
+      await sendToActiveTab({ type: "START_PICKER" });
       window.close();
-    } catch {
+    } catch (e) {
+      console.warn("[RA-SYNC][POPUP] START_PICKER error:", e);
       quickMsg.textContent = "Hãy mở trang http:// trước";
     }
   });

@@ -78,6 +78,14 @@
     pickerActive: false,
   };
 
+  function extLog(...args) {
+    console.log(`[RA-SYNC][${state.role}/N${state.nodeId ?? "?"}]`, ...args);
+  }
+
+  function isLoopbackWsUrl(wsUrl) {
+    return /^wss?:\/\/(127\.0\.0\.1|localhost)(:|\/|$)/i.test(String(wsUrl || ""));
+  }
+
   // ==================== HELPERS ====================
 
   function normalizeHubWsUrl(raw) {
@@ -110,7 +118,7 @@
       .split(/[\s,;+]+/)
       .map((x) => x.trim().toUpperCase())
       .filter(Boolean)
-      .slice(0, 12);
+      .slice(0, 40);
   }
 
   function safeUuid() {
@@ -314,9 +322,17 @@
       state.clusterConnected = Boolean(d.cluster_connected);
       lastReportedSeatsKey = seatKey;
 
-      if (!state.hubUrlUserEdited && !state.hubUrl && state.monitorUrl) {
-        state.hubUrl = normalizeHubWsUrl(state.monitorUrl);
-        if (state.syncMode === "LAN" && state.wsStatus === "DISCONNECTED" && state.hubUrl) {
+      const detectedHub = state.monitorUrl ? normalizeHubWsUrl(state.monitorUrl) : "";
+      const shouldAutoAdoptHub =
+        Boolean(detectedHub) &&
+        ((!state.hubUrlUserEdited && !state.hubUrl) ||
+          (state.wsStatus !== "CONNECTED" &&
+            isLoopbackWsUrl(state.hubUrl) &&
+            !isLoopbackWsUrl(detectedHub)));
+      if (shouldAutoAdoptHub) {
+        extLog("Auto-adopting LAN Hub from /api/node/status:", detectedHub);
+        state.hubUrl = detectedHub;
+        if (state.syncMode === "LAN" && state.wsStatus !== "CONNECTING") {
           connectLanHub(state.hubUrl);
         }
       }
@@ -398,6 +414,7 @@
     }
 
     if (state.activated) {
+      extLog("Initialized:", { role: state.role, nodeId: state.nodeId, syncMode: state.syncMode, hubUrl: state.hubUrl });
       mountHud();
       if (state.syncMode === "LAN" && state.hubUrl) {
         connectLanHub(state.hubUrl);
@@ -551,8 +568,11 @@
       if (state.ws !== ws) return;
       state.wsStatus = "CONNECTED";
       state.wsError = "";
+      extLog("WebSocket connected to Hub:", wsUrl);
       sendHelloToHub();
-      runClockCalibration(25);
+      runClockCalibration(25).then((cs) => {
+        if (cs) extLog(`Clock calibrated: offset=${cs.offsetMs.toFixed(3)}ms, minRTT=${cs.minRttMs.toFixed(2)}ms, jitter=±${cs.jitterMs.toFixed(2)}ms`);
+      });
       // Periodic drift re-calibration every 20s when idle
       state.recalibTimer = setInterval(() => {
         if (!state.activeFire && state.wsStatus === "CONNECTED") {
@@ -630,6 +650,7 @@
       if (state.ws !== ws) return;
       state.wsStatus = "ERROR";
       state.wsError = "Không kết nối được Hub (:8090 hoặc :8095)";
+      extLog("WebSocket error on:", wsUrl);
       renderHud();
     };
 
@@ -1069,7 +1090,25 @@
     renderHud();
 
     handle.promise
-      .then((spinRes) => {
+      .then(async (spinRes) => {
+        // If prepareForFire() is still in flight (e.g. very short delay or slow DOM render), await it briefly!
+        if (!preparedResult && preparedPromise) {
+          try {
+            await Promise.race([
+              preparedPromise,
+              new Promise((r) => setTimeout(r, 450)),
+            ]);
+          } catch {
+            /* ignore */
+          }
+        } else if (!preparedResult && !preparedPromise) {
+          try {
+            preparedResult = await prepareForFire(cmd);
+          } catch {
+            /* ignore */
+          }
+        }
+
         // ===== HOT PATH: T = 0.000 ms =====
         const prevJobId =
           state.role === "NODE"
@@ -1083,6 +1122,7 @@
         if (cmd.trigger_method === "DIRECT_API" && state.role === "NODE") {
           if (prep && prep.ok && prep.prebuiltBody) {
             directRequestId = prep.clientRequestId;
+            extLog(`FIRE [${fireId}] DIRECT_API POST /api/bookings`, { seats: prep.resolvedSeatLabels, spinErrMs: spinRes.spinErrorMs });
             directFetchPromise = fetch("/api/bookings", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
@@ -1090,12 +1130,14 @@
             });
           } else {
             triggerStatus = prep?.error || "DIRECT_PREP_FAILED";
+            extLog(`FIRE [${fireId}] DIRECT_API skipped:`, triggerStatus, prep);
           }
         } else {
           const btn =
             findBookingSubmitButton(cmd.custom_selector) || (prep && prep.button);
           if (!btn) {
             triggerStatus = "NO_BUTTON";
+            extLog(`FIRE [${fireId}] DOM_CLICK failed: NO_BUTTON`);
           } else if (btn.disabled) {
             const unavail = prep?.seatCheck?.unavailable || [];
             const missing = prep?.seatCheck?.missing || [];
@@ -1111,7 +1153,9 @@
             } else {
               triggerStatus = "BUTTON_DISABLED";
             }
+            extLog(`FIRE [${fireId}] DOM_CLICK blocked (btn.disabled):`, triggerStatus, { btnText: btn.textContent?.trim(), btnTitle });
           } else {
+            extLog(`FIRE [${fireId}] DOM_CLICK -> btn.click()`, { btnText: btn.textContent?.trim(), seats: getSelectedSeatLabels(), spinErrMs: spinRes.spinErrorMs });
             btn.click();
             triggerStatus = state.role === "NODE" ? "PENDING" : "CLICKED";
           }
@@ -1193,8 +1237,13 @@
     }
   }
 
-  function triggerScheduleFireFromHud() {
+  async function triggerScheduleFireFromHud() {
     const fireId = `f-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+    if (state.seatMode === "SPECIFIED" && (!state.seatLabels || state.seatLabels.length === 0)) {
+      showBanner("ERR", "Chưa nhập mã ghế (vd: A05)", "", "err", 3000);
+      extLog("HUD fire aborted: empty seatLabels");
+      return;
+    }
     const payload = {
       fire_id: fireId,
       delay_ms: state.delayMs,
@@ -1206,24 +1255,47 @@
       custom_selector: state.customSelector || null,
     };
 
+    extLog("HUD triggerScheduleFire:", state.syncMode, payload);
+
     if (state.syncMode === "LAN") {
       if (state.wsStatus !== "CONNECTED") {
-        showBanner("ERR", "Chưa kết nối LAN Sync Hub", "", "err", 3000);
+        showBanner("ERR", "Chưa kết nối LAN Sync Hub", "Nhập IP Laptop 5 (:8090) rồi bấm Nối", "err", 3500);
+        extLog("HUD LAN fire aborted: wsStatus =", state.wsStatus);
         return;
       }
-      sendWs({ type: "schedule_fire", ...payload });
+      const ok = sendWs({ type: "schedule_fire", ...payload });
+      if (!ok) {
+        showBanner("ERR", "Gửi lệnh qua WebSocket thất bại", "", "err", 3000);
+      } else {
+        showBanner("ARMED", "Đã phát lệnh bắn tới LAN Hub...", `Ghế: ${state.seatLabels.join(", ")}`, "info", 2000);
+      }
     } else if (state.syncMode === "LOCAL_TABS") {
-      chrome.runtime.sendMessage({
-        type: "LOCAL_MULTI_TAB_FIRE",
-        fireId,
-        delayMs: state.delayMs,
-        seatLabels: state.seatLabels,
-        showtimeId: state.showtimeId,
-        seatMode: state.seatMode,
-        triggerMethod: state.triggerMethod,
-        perNodeOffsetMs: state.perNodeOffsetMs,
-        customSelector: state.customSelector || null,
-      });
+      try {
+        const resp = await chrome.runtime.sendMessage({
+          type: "LOCAL_MULTI_TAB_FIRE",
+          fireId,
+          delayMs: state.delayMs,
+          seatLabels: state.seatLabels,
+          showtimeId: state.showtimeId,
+          seatMode: state.seatMode,
+          triggerMethod: state.triggerMethod,
+          perNodeOffsetMs: state.perNodeOffsetMs,
+          customSelector: state.customSelector || null,
+        });
+        extLog("HUD LOCAL_MULTI_TAB_FIRE response:", resp);
+        if (!resp || !resp.ok) {
+          showBanner(
+            "ERR",
+            "Không tìm thấy tab Booking nào!",
+            resp?.error || "Hãy mở trang Booking rồi thử lại",
+            "err",
+            4000
+          );
+        }
+      } catch (e) {
+        extLog("HUD LOCAL_MULTI_TAB_FIRE error:", e);
+        showBanner("ERR", "Lỗi gọi Extension Service Worker", String(e).slice(0, 60), "err", 4000);
+      }
     } else {
       // STANDALONE wall-clock target
       let targetEpochMs;
@@ -1966,7 +2038,7 @@
     const seatDl = $("hud-seat-list");
     if (seatDl) {
       const opts = [];
-      for (const r of ["A", "B", "C", "D"]) {
+      for (const r of ["A", "B", "C", "D", "E"]) {
         for (let c = 1; c <= 8; c += 1) {
           opts.push(`<option value="${r}${String(c).padStart(2, "0")}"></option>`);
         }

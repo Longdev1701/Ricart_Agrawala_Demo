@@ -34,7 +34,42 @@
     runOrder: [],
     activeRunId: null,
     countdownTimer: null,
+    activityLogs: [],
   };
+
+  function ctrlLog(level, message, extra) {
+    const now = new Date();
+    const ts = `${String(now.getHours()).padStart(2, "0")}:${String(now.getMinutes()).padStart(2, "0")}:${String(now.getSeconds()).padStart(2, "0")}.${String(now.getMilliseconds()).padStart(3, "0")}`;
+    const tag = level === "err" ? "ERR" : level === "warn" ? "WARN" : level === "ok" ? "OK" : "INFO";
+    if (extra !== undefined) {
+      console.log(`[RA-SYNC][CTRL][${tag}] ${message}`, extra);
+    } else {
+      console.log(`[RA-SYNC][CTRL][${tag}] ${message}`);
+    }
+    state.activityLogs.unshift({ ts, level, tag, message });
+    if (state.activityLogs.length > 80) state.activityLogs.pop();
+    renderActivityLog();
+  }
+
+  function renderActivityLog() {
+    const cnt = $("log-count");
+    const box = $("activity-log");
+    if (!box) return;
+    if (cnt) cnt.textContent = String(state.activityLogs.length);
+    if (state.activityLogs.length === 0) {
+      box.innerHTML = `<div class="empty-cell">Chưa có sự kiện</div>`;
+      return;
+    }
+    box.innerHTML = state.activityLogs
+      .map(
+        (item) => `<div class="log-line">
+          <span class="log-ts">${escapeHtml(item.ts)}</span>
+          <span class="log-tag ${escapeHtml(item.level)}">[${escapeHtml(item.tag)}]</span>
+          <span>${escapeHtml(item.message)}</span>
+        </div>`
+      )
+      .join("");
+  }
 
   function escapeHtml(s) {
     return String(s ?? "")
@@ -78,7 +113,7 @@
       .split(/[\s,;+]+/)
       .map((x) => x.trim().toUpperCase())
       .filter((x) => /^[A-Z]\d{1,2}$/.test(x))
-      .slice(0, 12);
+      .slice(0, 40);
   }
 
   function populateSeatDatalist(labels) {
@@ -335,8 +370,16 @@
       if (state.ws !== ws) return;
       state.wsStatus = "ONLINE";
       state.wsError = "";
+      ctrlLog("ok", `Đã kết nối Hub ${wsUrl}`);
       sendHello();
-      runCalibration(25);
+      runCalibration(25).then(() => {
+        if (state.clockSync) {
+          ctrlLog(
+            "info",
+            `Đồng bộ đồng hồ: RTT min ${state.clockSync.minRttMs.toFixed(2)}ms, lệch ±${state.clockSync.maxUncertaintyMs.toFixed(2)}ms`
+          );
+        }
+      });
       loadShowtimesFromHttpBase(httpBaseFromWs(wsUrl));
       renderHeader();
     };
@@ -361,11 +404,17 @@
       if (msg.type === "welcome" || msg.type === "peers") {
         if (Array.isArray(msg.peers)) {
           state.lanPeers = msg.peers;
+          const bookingNodes = msg.peers.filter(isBookingParticipant);
+          ctrlLog("info", `Cập nhật danh sách LAN Hub: ${bookingNodes.length} Booking Node đang kết nối`);
           renderPeers();
         }
         return;
       }
       if (msg.type === "fire_command") {
+        ctrlLog(
+          "ok",
+          `Nhận lệnh bắn [${msg.fire_id}] (${msg.trigger_method}, ghế: ${(msg.seat_labels || []).join(", ") || "đang chọn"}, delay: ${Math.round(msg.delay_ms || 0)}ms)`
+        );
         ensureRun(msg.fire_id, {
           fireId: msg.fire_id,
           mode: "LAN",
@@ -384,10 +433,15 @@
         return;
       }
       if (msg.type === "cancel_fire") {
+        ctrlLog("warn", `Đã hủy lệnh bắn [${msg.fire_id || "all"}]`);
         stopVisualCountdown("CANCELLED");
         return;
       }
       if (msg.type === "fire_report") {
+        ctrlLog(
+          msg.outcome === "SUCCESS" ? "ok" : ["PENDING", "QUEUED", "WAITING", "PROCESSING"].includes(msg.outcome) ? "info" : "warn",
+          `Báo cáo N${msg.node_id ?? "?"}: outcome=${msg.outcome || "?"}${msg.request_ts != null ? ` ts=${msg.request_ts}` : ""}${Number.isFinite(msg.spin_error_ms) ? ` spin=${msg.spin_error_ms.toFixed(3)}ms` : ""}`
+        );
         upsertReport(msg);
       }
     };
@@ -396,6 +450,7 @@
       if (state.ws !== ws) return;
       state.wsStatus = "ERROR";
       state.wsError = "Không kết nối được Hub (:8090 hoặc :8095)";
+      ctrlLog("err", `Lỗi WebSocket tới ${wsUrl} — kiểm tra Monitor (:8090) đã chạy bản mới có /ws/sync chưa!`);
       renderHeader();
     };
 
@@ -403,6 +458,7 @@
       if (state.ws !== ws) return;
       state.ws = null;
       if (state.wsStatus !== "ERROR") state.wsStatus = "OFFLINE";
+      ctrlLog("warn", `Ngắt kết nối Hub ${wsUrl}`);
       renderHeader();
     };
   }
@@ -530,8 +586,19 @@
   }
 
   async function pickFirstAvailableSeat() {
-    const httpBase = httpBaseFromWs(state.hubUrl);
-    if (!httpBase) return;
+    let httpBase = httpBaseFromWs(state.hubUrl);
+    if (!httpBase && state.localTabs.length > 0) {
+      try {
+        httpBase = new URL(state.localTabs[0].url).origin;
+      } catch {
+        httpBase = "";
+      }
+    }
+    if (!httpBase) {
+      $("time-err").textContent = "Chưa có địa chỉ Monitor/Node để lấy danh sách ghế";
+      ctrlLog("warn", "pickFirstAvailableSeat: không có httpBase");
+      return;
+    }
     try {
       let stId = Number($("in-showtime").value) || null;
       if (!stId) {
@@ -541,12 +608,25 @@
           if (Array.isArray(list) && list.length > 0) stId = list[0].id;
         }
       }
-      if (!stId) return;
-      const r = await fetch(`${httpBase}/api/showtimes/${stId}/live-seats`);
-      if (!r.ok) return;
-      const seats = await r.json();
-      if (!Array.isArray(seats)) return;
-      const avail = seats.filter((s) => s.status === "AVAILABLE").map((s) => s.label);
+      if (!stId) {
+        $("time-err").textContent = "Không lấy được suất chiếu từ " + httpBase;
+        ctrlLog("err", `Không lấy được /api/showtimes từ ${httpBase}`);
+        return;
+      }
+      let r = await fetch(`${httpBase}/api/showtimes/${stId}/live-seats`);
+      if (!r.ok) {
+        r = await fetch(`${httpBase}/api/showtimes/${stId}/seats`);
+      }
+      if (!r.ok) {
+        $("time-err").textContent = `Lỗi lấy danh sách ghế (HTTP ${r.status})`;
+        ctrlLog("err", `Lỗi lấy ghế từ ${httpBase} (HTTP ${r.status})`);
+        return;
+      }
+      const payload = await r.json();
+      const seats = Array.isArray(payload) ? payload : Array.isArray(payload?.seats) ? payload.seats : [];
+      const avail = seats
+        .filter((s) => (s.db_status || s.status) === "AVAILABLE")
+        .map((s) => s.label);
       if (avail.length > 0) {
         populateSeatDatalist(avail);
         $("sel-seat-mode").value = "SPECIFIED";
@@ -554,36 +634,57 @@
         $("in-seats").value = avail[0];
         persistFormSettings();
         $("time-err").textContent = "";
+        ctrlLog("ok", `Chọn ghế trống đầu tiên: ${avail[0]} (còn ${avail.length} ghế trống ở suất #${stId})`);
       } else {
         $("time-err").textContent = "Hết ghế trống ở suất này — hãy Reset cụm trên Monitor";
+        ctrlLog("warn", `Hết ghế trống ở suất #${stId}`);
       }
-    } catch {
-      /* ignore */
+    } catch (e) {
+      $("time-err").textContent = `Không gọi được ${httpBase}: ${String(e)}`;
+      ctrlLog("err", `pickFirstAvailableSeat lỗi: ${String(e)}`);
     }
   }
 
   async function preselectSeatsOnAll() {
     const cfg = getFormConfig();
-    if (cfg.seatLabels.length === 0) return;
+    if (cfg.seatLabels.length === 0) {
+      $("time-err").textContent = "Hãy nhập mã ghế (vd: A05) trước khi chọn trước";
+      ctrlLog("warn", "Chọn trước ghế thất bại: chưa nhập mã ghế");
+      return;
+    }
     persistFormSettings();
-    const parts = getSelectedParticipants();
+    let parts = getSelectedParticipants();
+    if (state.mode === "LOCAL_TABS" && parts.length === 0) {
+      await scanLocalTabs();
+      parts = getSelectedParticipants();
+    }
+    if (parts.length === 0) {
+      $("time-err").textContent =
+        state.mode === "LAN"
+          ? "Chưa có Booking Node nào kết nối Hub LAN"
+          : "Không tìm thấy tab Booking nào trên trình duyệt";
+      ctrlLog("warn", `Chọn trước ghế: 0 mục tiêu (${state.mode})`);
+      return;
+    }
     if (state.mode === "LAN") {
       const targetNodeIds = parts.map((p) => p.node_id).filter((n) => n != null);
       const targetClientIds = parts.map((p) => p.client_id).filter(Boolean);
-      sendWs({
+      const ok = sendWs({
         type: "select_seat",
         seat_labels: cfg.seatLabels,
         showtime_id: cfg.showtimeId,
         target_node_ids: targetNodeIds.length ? targetNodeIds : null,
         target_client_ids: targetClientIds.length ? targetClientIds : null,
       });
+      ctrlLog(ok ? "ok" : "err", ok ? `Đã gửi chọn trước ghế [${cfg.seatLabels.join(", ")}] tới ${parts.length} máy LAN` : "Gửi select_seat thất bại (WS chưa mở)");
     } else {
-      await chrome.runtime.sendMessage({
+      const resp = await chrome.runtime.sendMessage({
         type: "LOCAL_SELECT_SEAT",
         seatLabels: cfg.seatLabels,
         showtimeId: cfg.showtimeId,
         targetTabIds: parts.map((t) => t.tabId),
       });
+      ctrlLog("ok", `Đã gửi chọn trước ghế [${cfg.seatLabels.join(", ")}] tới ${resp?.count ?? parts.length} tab cục bộ`);
       setTimeout(scanLocalTabs, 250);
     }
   }
@@ -592,6 +693,8 @@
     const cfg = getFormConfig();
     $("time-err").textContent = "";
     if (cfg.seatMode === "SPECIFIED" && cfg.seatLabels.length === 0) {
+      $("time-err").textContent = "Hãy nhập mã ghế hợp lệ (vd: A05 hoặc A05, A06)";
+      ctrlLog("warn", "Bắn đồng thời bị hủy: chưa nhập mã ghế");
       $("in-seats").focus();
       return;
     }
@@ -604,18 +707,21 @@
       const targetTs = parseStartTimeToEpochMs(cfg.startTimeStr);
       if (!targetTs) {
         $("time-err").textContent = "Giờ bắt đầu không hợp lệ";
+        ctrlLog("warn", `Giờ bắt đầu không hợp lệ: "${cfg.startTimeStr}"`);
         $("in-start-time").focus();
         return;
       }
       const nowEpoch = performance.timeOrigin + performance.now();
       const diff = targetTs - nowEpoch;
       if (diff < 300) {
-        $("time-err").textContent = "Mốc giờ đã qua — hãy chọn giờ tương lai";
+        $("time-err").textContent = "Mốc giờ đã qua — bấm '+10s' hoặc 'Phút tới' rồi bắn lại";
+        ctrlLog("warn", `Mốc giờ ${cfg.startTimeStr} đã qua (${Math.round(diff)}ms) — hãy bấm +10s hoặc đổi sang Đếm ngược`);
         $("in-start-time").focus();
         return;
       }
       if (diff > 3600000) {
         $("time-err").textContent = "Tối đa hẹn trước 60 phút";
+        ctrlLog("warn", "Mốc giờ vượt quá 60 phút");
         return;
       }
       effectiveDelayMs = diff;
@@ -625,22 +731,26 @@
 
     persistFormSettings();
     const fireId = `run-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-    const parts = getSelectedParticipants();
+    let parts = getSelectedParticipants();
 
     if (state.mode === "LAN") {
       if (state.wsStatus !== "ONLINE") {
-        state.wsError = "Chưa kết nối Hub";
+        state.wsError = "Chưa kết nối Hub — bấm Kết nối trước";
+        $("time-err").textContent = state.wsError;
+        ctrlLog("err", "Bắn LAN thất bại: WebSocket Hub đang OFFLINE/ERROR");
         renderHeader();
         return;
       }
       const targetNodeIds = parts.map((p) => p.node_id).filter((n) => n != null);
       const targetClientIds = parts.map((p) => p.client_id).filter(Boolean);
       if (targetClientIds.length === 0) {
-        state.wsError = "Chưa chọn máy nào để bắn";
+        state.wsError = "Chưa có Booking Node nào được chọn — mở trang Booking trên Laptop 1–4 và kết nối Hub";
+        $("time-err").textContent = state.wsError;
+        ctrlLog("warn", "Bắn LAN thất bại: 0 Booking Node đang chọn");
         renderHeader();
         return;
       }
-      sendWs({
+      const ok = sendWs({
         type: "schedule_fire",
         fire_id: fireId,
         delay_ms: effectiveDelayMs,
@@ -653,9 +763,21 @@
         target_node_ids: targetNodeIds.length ? targetNodeIds : null,
         target_client_ids: targetClientIds,
       });
+      ctrlLog(
+        ok ? "ok" : "err",
+        ok
+          ? `Đã phát schedule_fire [${fireId}] tới ${targetClientIds.length} máy LAN (ghế: ${cfg.seatLabels.join(",") || "đang chọn"}, sau ${Math.round(effectiveDelayMs)}ms)`
+          : "Gửi schedule_fire qua WS thất bại"
+      );
     } else {
+      if (parts.length === 0) {
+        await scanLocalTabs();
+        parts = getSelectedParticipants();
+      }
       const targetTabIds = parts.map((t) => t.tabId);
       if (targetTabIds.length === 0) {
+        $("time-err").textContent = "Chưa tìm thấy tab Booking nào — hãy mở trang Booking (http://localhost:8080) rồi bấm Quét tab";
+        ctrlLog("warn", "Bắn Multi-Tab thất bại: 0 tab Booking được tìm thấy");
         return;
       }
       ensureRun(fireId, {
@@ -680,6 +802,10 @@
         targetTabIds,
       });
       if (resp && resp.ok) {
+        ctrlLog(
+          "ok",
+          `Đã hẹn LOCAL_MULTI_TAB_FIRE [${fireId}] cho ${resp.targetCount} tab (ghế: ${cfg.seatLabels.join(",") || "đang chọn"}, sau ${Math.round(resp.delayMs || effectiveDelayMs)}ms)`
+        );
         const prefix = targetWallTime ? `Lúc ${targetWallTime} | ` : "";
         startVisualCountdown(
           resp.delayMs || effectiveDelayMs,
@@ -687,6 +813,10 @@
         );
         renderReports();
         renderHistory();
+      } else {
+        const errTxt = (resp && resp.error) || "NO_TARGET_TABS";
+        $("time-err").textContent = `Không bắn được Multi-Tab: ${errTxt}`;
+        ctrlLog("err", `LOCAL_MULTI_TAB_FIRE thất bại: ${errTxt}`);
       }
     }
   }
@@ -1081,6 +1211,12 @@
     renderReports();
     renderHistory();
   });
+  if ($("btn-clear-log")) {
+    $("btn-clear-log").addEventListener("click", () => {
+      state.activityLogs = [];
+      renderActivityLog();
+    });
+  }
 
   document.querySelectorAll("[data-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -1103,7 +1239,12 @@
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg && msg.type === "LOCAL_FIRE_REPORT_BROADCAST" && msg.report) {
-      upsertReport(msg.report);
+      const r = msg.report;
+      ctrlLog(
+        r.outcome === "SUCCESS" ? "ok" : ["PENDING", "QUEUED", "WAITING", "PROCESSING"].includes(r.outcome) ? "info" : "warn",
+        `[Multi-Tab] N${r.node_id ?? "?"}: outcome=${r.outcome || "?"}${r.request_ts != null ? ` ts=${r.request_ts}` : ""}`
+      );
+      upsertReport(r);
     }
   });
 
