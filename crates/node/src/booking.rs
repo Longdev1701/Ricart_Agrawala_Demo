@@ -398,7 +398,7 @@ pub async fn run_booking_job(
 
     let book_req = StorageBookRequest {
         run_id: run_id.clone(),
-        node_id: state.config.node_id,
+        node_id: state.node_id(),
         request_id,
         showtime_id: resource.showtime_id,
         seat_id: resource.seat_id,
