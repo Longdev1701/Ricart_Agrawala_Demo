@@ -151,6 +151,7 @@ function handleMessage(client, rawText) {
       showtime_id: val.showtime_id ?? null,
       seat_labels: Array.isArray(val.seat_labels) ? val.seat_labels : [],
       target_node_ids: val.target_node_ids ?? null,
+      target_client_ids: val.target_client_ids ?? null,
     });
     return;
   }
@@ -180,9 +181,20 @@ function handleMessage(client, rawText) {
       trigger_method: val.trigger_method || "DOM_CLICK",
       per_node_offset_ms: val.per_node_offset_ms || {},
       target_node_ids: val.target_node_ids ?? null,
+      target_client_ids: val.target_client_ids ?? null,
       custom_selector: val.custom_selector ?? null,
       seat_mode: val.seat_mode || "SPECIFIED",
     });
+
+    if (delayMs > 2000) {
+      setTimeout(() => {
+        broadcast({
+          type: "prepare",
+          fire_id: fireId,
+          server_mono_us: nowMonoUs(),
+        });
+      }, Math.max(50, Math.floor(delayMs - 1500)));
+    }
 
     if (delayMs > 150) {
       const wakeWait = Math.max(10, Math.floor(delayMs - 65));

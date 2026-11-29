@@ -217,7 +217,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
       await broadcastToTabs(targetTabIds, cmd);
 
-      // Schedule wake-up pulse at T-65ms so background tabs wake up before the 0.01ms spin window
+      // Schedule prepare pulse at T-1500ms + wake pulse at T-65ms so background tabs never stall
+      const prepTid =
+        delayMs > 2000
+          ? setTimeout(() => {
+              broadcastToTabs(targetTabIds, {
+                type: "LOCAL_PREPARE",
+                fire_id: fireId,
+              });
+            }, Math.max(50, Math.floor(delayMs - 1500)))
+          : null;
+
       if (delayMs > 150) {
         const wakeDelay = Math.max(15, Math.floor(delayMs - 65));
         const tid = setTimeout(() => {
@@ -229,7 +239,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             wake_epoch_ms: performance.timeOrigin + performance.now(),
           });
         }, wakeDelay);
-        activeLocalWakeTimers.set(fireId, { tid, targetTabIds });
+        activeLocalWakeTimers.set(fireId, { tid, prepTid, targetTabIds });
         updateKeepAlive();
       }
 
@@ -250,6 +260,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       for (const [fid, entry] of activeLocalWakeTimers.entries()) {
         if (!msg.fireId || msg.fireId === fid) {
           clearTimeout(entry.tid);
+          if (entry.prepTid) clearTimeout(entry.prepTid);
           activeLocalWakeTimers.delete(fid);
           await broadcastToTabs(entry.targetTabIds, {
             type: "LOCAL_CANCEL_COMMAND",

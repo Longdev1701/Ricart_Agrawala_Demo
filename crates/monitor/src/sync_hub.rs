@@ -277,6 +277,7 @@ async fn handle_sync_socket(socket: WebSocket, state: Arc<MonitorState>) {
                                     "showtime_id": val.get("showtime_id").cloned().unwrap_or(Value::Null),
                                     "seat_labels": val.get("seat_labels").cloned().unwrap_or_else(|| json!([])),
                                     "target_node_ids": val.get("target_node_ids").cloned().unwrap_or(Value::Null),
+                                    "target_client_ids": val.get("target_client_ids").cloned().unwrap_or(Value::Null),
                                 }));
                             }
                             "schedule_fire" => {
@@ -308,11 +309,28 @@ async fn handle_sync_socket(socket: WebSocket, state: Arc<MonitorState>) {
                                     "trigger_method": val.get("trigger_method").cloned().unwrap_or_else(|| json!("DOM_CLICK")),
                                     "per_node_offset_ms": val.get("per_node_offset_ms").cloned().unwrap_or_else(|| json!({})),
                                     "target_node_ids": val.get("target_node_ids").cloned().unwrap_or(Value::Null),
+                                    "target_client_ids": val.get("target_client_ids").cloned().unwrap_or(Value::Null),
                                     "custom_selector": val.get("custom_selector").cloned().unwrap_or(Value::Null),
                                     "seat_mode": val.get("seat_mode").cloned().unwrap_or_else(|| json!("SPECIFIED")),
                                 }));
 
-                                // Send a wake-up pulse ~65ms before T=0 so backgrounded tabs exit timer throttling
+                                // Send a prepare pulse at T-1500ms so backgrounded tabs pre-select seats reliably
+                                if delay_ms > 2000.0 {
+                                    let prep_wait_ms = (delay_ms - 1500.0).max(50.0) as u64;
+                                    let st_prep = Arc::clone(&state);
+                                    let fid_prep = fire_id.clone();
+                                    tokio::spawn(async move {
+                                        tokio::time::sleep(Duration::from_millis(prep_wait_ms)).await;
+                                        let now_u = st_prep.sync_hub.now_mono_us();
+                                        st_prep.sync_hub.broadcast(&json!({
+                                            "type": "prepare",
+                                            "fire_id": fid_prep,
+                                            "server_mono_us": now_u,
+                                        }));
+                                    });
+                                }
+
+                                // Send a wake-up pulse ~65ms before T=0 so backgrounded tabs jump straight into spin
                                 if delay_ms > 150.0 {
                                     let wake_wait_ms = (delay_ms - 65.0).max(10.0) as u64;
                                     let st = Arc::clone(&state);

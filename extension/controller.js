@@ -10,7 +10,7 @@
   const clockRes = PT.measureClockResolution();
 
   const DEFAULT_SEATS = [];
-  for (const row of ["A", "B", "C", "D"]) {
+  for (const row of ["A", "B", "C", "D", "E"]) {
     for (let c = 1; c <= 8; c += 1) {
       DEFAULT_SEATS.push(`${row}${String(c).padStart(2, "0")}`);
     }
@@ -521,6 +521,39 @@
     return state.localTabs.filter((t) => !state.uncheckedKeys.has(`tab-${t.tabId}`));
   }
 
+  async function pickFirstAvailableSeat() {
+    const httpBase = httpBaseFromWs(state.hubUrl);
+    if (!httpBase) return;
+    try {
+      let stId = Number($("in-showtime").value) || null;
+      if (!stId) {
+        const rSt = await fetch(`${httpBase}/api/showtimes`);
+        if (rSt.ok) {
+          const list = await rSt.json();
+          if (Array.isArray(list) && list.length > 0) stId = list[0].id;
+        }
+      }
+      if (!stId) return;
+      const r = await fetch(`${httpBase}/api/showtimes/${stId}/live-seats`);
+      if (!r.ok) return;
+      const seats = await r.json();
+      if (!Array.isArray(seats)) return;
+      const avail = seats.filter((s) => s.status === "AVAILABLE").map((s) => s.label);
+      if (avail.length > 0) {
+        populateSeatDatalist(avail);
+        $("sel-seat-mode").value = "SPECIFIED";
+        syncSeatInputState();
+        $("in-seats").value = avail[0];
+        persistFormSettings();
+        $("time-err").textContent = "";
+      } else {
+        $("time-err").textContent = "Hết ghế trống ở suất này — hãy Reset cụm trên Monitor";
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+
   async function preselectSeatsOnAll() {
     const cfg = getFormConfig();
     if (cfg.seatLabels.length === 0) return;
@@ -528,11 +561,13 @@
     const parts = getSelectedParticipants();
     if (state.mode === "LAN") {
       const targetNodeIds = parts.map((p) => p.node_id).filter((n) => n != null);
+      const targetClientIds = parts.map((p) => p.client_id).filter(Boolean);
       sendWs({
         type: "select_seat",
         seat_labels: cfg.seatLabels,
         showtime_id: cfg.showtimeId,
         target_node_ids: targetNodeIds.length ? targetNodeIds : null,
+        target_client_ids: targetClientIds.length ? targetClientIds : null,
       });
     } else {
       await chrome.runtime.sendMessage({
@@ -591,6 +626,12 @@
         return;
       }
       const targetNodeIds = parts.map((p) => p.node_id).filter((n) => n != null);
+      const targetClientIds = parts.map((p) => p.client_id).filter(Boolean);
+      if (targetClientIds.length === 0) {
+        state.wsError = "Chưa chọn máy nào để bắn";
+        renderHeader();
+        return;
+      }
       sendWs({
         type: "schedule_fire",
         fire_id: fireId,
@@ -602,6 +643,7 @@
         trigger_method: cfg.triggerMethod,
         per_node_offset_ms: cfg.perNodeOffsetMs,
         target_node_ids: targetNodeIds.length ? targetNodeIds : null,
+        target_client_ids: targetClientIds,
       });
     } else {
       const targetTabIds = parts.map((t) => t.tabId);
@@ -841,18 +883,15 @@
         : "—";
 
     const banner = $("verdict-banner");
-    const terminalOutcomes = new Set([
-      "SUCCESS",
-      "SEAT_TAKEN",
-      "FAILED",
-      "PARTITION_BLOCKED",
-      "SYNCING",
-      "CLICKED",
-      "NO_BUTTON",
-      "BUTTON_DISABLED",
-    ]);
+    const isTerminalOutcome = (o) => {
+      if (!o) return false;
+      if (["PENDING", "QUEUED", "WAITING", "PROCESSING", "BLOCKED"].includes(o)) {
+        return false;
+      }
+      return true;
+    };
     const allTerminal =
-      list.length > 0 && list.every((r) => terminalOutcomes.has(r.outcome));
+      list.length > 0 && list.every((r) => isTerminalOutcome(r.outcome));
 
     if (list.length === 0) {
       banner.classList.add("hidden");
@@ -867,7 +906,7 @@
       banner.textContent = `OK: 1 SUCCESS${stats.seatTakenCount > 0 ? `, ${stats.seatTakenCount} SEAT_TAKEN` : ""} (Δmax ${stats.spreadMs?.toFixed(3) ?? "—"} ms)`;
     } else if (allTerminal) {
       banner.className = "verdict-banner err";
-      banner.textContent = `Hoàn tất (${stats.successCount} SUCCESS / ${stats.seatTakenCount} SEAT_TAKEN)`;
+      banner.textContent = `Không có vé nào được đặt (${stats.successCount} SUCCESS / ${stats.seatTakenCount} TAKEN) — xem cột Kết quả`;
     } else {
       banner.className = "verdict-banner warn";
       banner.textContent = `Đang chờ RA (${list.length} máy | Δmax ${stats.spreadMs?.toFixed(3) ?? "—"} ms)`;
@@ -897,9 +936,9 @@
         const outCls =
           r.outcome === "SUCCESS"
             ? "ok-txt"
-            : r.outcome === "SEAT_TAKEN" || r.outcome?.includes("FAIL") || r.outcome?.includes("ERR")
-            ? "err-txt"
-            : "warn-txt";
+            : ["PENDING", "QUEUED", "WAITING", "PROCESSING", "BLOCKED"].includes(r.outcome)
+            ? "warn-txt"
+            : "err-txt";
         return `<tr>
           <td><b>N${escapeHtml(r.node_id ?? "?")}</b></td>
           <td>${escapeHtml(PT.fmtSignedMs(Number(r.target_offset_ms || 0), 2).replace(" ms", ""))}</td>
@@ -1021,6 +1060,7 @@
     state.uncheckedKeys.clear();
     renderPeers();
   });
+  $("btn-pick-free").addEventListener("click", pickFirstAvailableSeat);
   $("btn-preselect").addEventListener("click", preselectSeatsOnAll);
   $("btn-fire").addEventListener("click", fireAll);
   $("btn-cancel").addEventListener("click", cancelFire);

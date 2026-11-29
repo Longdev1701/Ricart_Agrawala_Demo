@@ -229,6 +229,15 @@
         return;
       }
 
+      // If tab is hidden/backgrounded, Chrome clamps setTimeout to >=1000ms:
+      // jump straight into spin-wait once inside 120ms so we never miss T=0 by 1.5s!
+      const isHidden =
+        typeof document !== "undefined" && Boolean(document.hidden);
+      if (isHidden && remaining <= 120) {
+        executeFinalSpin();
+        return;
+      }
+
       const sleepMs =
         remaining > 3000
           ? 200
@@ -246,10 +255,25 @@
 
     return {
       promise,
+      prepareNow() {
+        if (finished || cancelled || prepared) return;
+        prepared = true;
+        if (onPrepare) {
+          try {
+            onPrepare(Math.max(0, targetPerfMs - performance.now()));
+          } catch (_) {
+            /* ignore */
+          }
+        }
+      },
       wakeNow() {
         if (finished || cancelled) return;
         const remaining = targetPerfMs - performance.now();
-        if (remaining <= Math.max(spinLeadMs + 55, 85)) {
+        if (remaining <= 220) {
+          // NEVER schedule another setTimeout on wake (Chrome clamps background timers to ~1500ms!)
+          clearTimer();
+          executeFinalSpin();
+        } else if (remaining <= 2500) {
           clearTimer();
           stepLoop();
         }

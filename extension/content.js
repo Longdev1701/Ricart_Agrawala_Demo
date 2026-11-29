@@ -173,18 +173,41 @@
     const sel = (customSel || state.customSelector || "").trim();
     if (sel) {
       try {
-        return document.querySelector(sel);
+        const found = document.querySelector(sel);
+        if (found) return found;
       } catch {
-        return null;
+        /* invalid selector — fall through to auto-detect on Booking pages */
       }
+      if (state.role !== "NODE") return null;
     }
+
+    // 1) Exact structural match for Booking Client submit button (excludes modals, header, footer, job-strip)
+    const bookingCard = document.querySelector(".body-grid .card:not(.seat-card)");
+    if (bookingCard) {
+      const cardBtns = Array.from(bookingCard.querySelectorAll("button.btn.primary")).filter(
+        (b) => !b.closest(".job-strip")
+      );
+      const exact = cardBtns.find((b) => {
+        const txt = (b.textContent || "").trim();
+        const title = b.getAttribute("title") || "";
+        return (
+          /Xác nhận đặt vé|Đặt cụm|Đặt \d+ ghế|Gửi REQUEST/i.test(txt) ||
+          /Gửi yêu cầu đặt vé/i.test(title)
+        );
+      });
+      if (exact) return exact;
+      if (cardBtns.length > 0) return cardBtns[0];
+    }
+
+    // 2) Broad fallback across document (still excluding modals, header, footer, job-strip)
     const candidates = Array.from(
       document.querySelectorAll("button.btn.primary")
     ).filter(
       (b) =>
         !b.closest(".modal-backdrop") &&
         !b.closest(".header") &&
-        !b.closest(".footer")
+        !b.closest(".footer") &&
+        !b.closest(".job-strip")
     );
     const matched = candidates.find((b) => {
       const txt = (b.textContent || "").trim();
@@ -195,6 +218,15 @@
       );
     });
     return matched || candidates[0] || null;
+  }
+
+  function detectNodeIdFromDom() {
+    const pills = Array.from(document.querySelectorAll(".header .pill"));
+    for (const p of pills) {
+      const m = (p.textContent || "").match(/\bNode\s*0?([1-4])\b/i);
+      if (m) return Number(m[1]);
+    }
+    return null;
   }
 
   async function selectSeatsInDom(seatLabels, showtimeId) {
@@ -247,8 +279,16 @@
 
   // ==================== NODE / MONITOR AUTO-DETECTION ====================
 
+  let lastReportedSeatsKey = "";
+
   async function pollNodeStatus() {
     if (state.role !== "NODE") return;
+    const domId = state.nodeId == null ? detectNodeIdFromDom() : null;
+    if (domId != null && state.nodeId == null) {
+      state.nodeId = domId;
+      sendHelloToHub();
+      renderHud();
+    }
     try {
       const ctrl = new AbortController();
       const t = setTimeout(() => ctrl.abort(), 1800);
@@ -258,11 +298,13 @@
       const d = await res.json();
       if (typeof d.node_id !== "number") return;
 
+      const seatKey = getSelectedSeatLabels().join(",");
       const changed =
         state.nodeId !== d.node_id ||
         state.faultMode !== d.fault_mode ||
         state.monitorUrl !== (d.monitor_url || "") ||
-        state.nodeLabel !== (d.node_label || "");
+        state.nodeLabel !== (d.node_label || "") ||
+        seatKey !== lastReportedSeatsKey;
 
       state.nodeId = d.node_id;
       state.nodeLabel = d.node_label || `Máy N${d.node_id}`;
@@ -270,6 +312,7 @@
       state.faultMode = d.fault_mode || null;
       state.runId = d.run_id || null;
       state.clusterConnected = Boolean(d.cluster_connected);
+      lastReportedSeatsKey = seatKey;
 
       if (!state.hubUrlUserEdited && !state.hubUrl && state.monitorUrl) {
         state.hubUrl = normalizeHubWsUrl(state.monitorUrl);
@@ -543,7 +586,7 @@
       }
 
       if (msg.type === "select_seat") {
-        if (shouldParticipate(msg.target_node_ids)) {
+        if (shouldParticipate(msg.target_node_ids, msg.target_client_ids)) {
           selectSeatsInDom(msg.seat_labels || [], msg.showtime_id ?? null).then(() =>
             sendHelloToHub()
           );
@@ -553,6 +596,13 @@
 
       if (msg.type === "fire_command") {
         handleIncomingFireCommand(msg, "LAN");
+        return;
+      }
+
+      if (msg.type === "prepare") {
+        if (state.activeFire && state.activeFire.fireId === msg.fire_id) {
+          state.activeFire.handle.prepareNow();
+        }
         return;
       }
 
@@ -603,10 +653,13 @@
 
   // ==================== PRECISION FIRE EXECUTION ====================
 
-  function shouldParticipate(targetNodeIds) {
+  function shouldParticipate(targetNodeIds, targetClientIds) {
     if (state.role === "CONTROLLER") return false;
+    if (Array.isArray(targetClientIds) && targetClientIds.length > 0) {
+      return targetClientIds.includes(CLIENT_ID);
+    }
     if (!Array.isArray(targetNodeIds) || targetNodeIds.length === 0) return true;
-    if (state.nodeId == null) return true;
+    if (state.nodeId == null) return false;
     return targetNodeIds.includes(state.nodeId);
   }
 
@@ -731,14 +784,32 @@
       }
     }
 
-    // DOM_CLICK mode: pre-select seats in DOM so submit button is enabled BEFORE spin window
-    if (cmd.seat_mode !== "CURRENT" && labels.length > 0) {
-      await selectSeatsInDom(labels, cmd.showtime_id ?? null);
+    // DOM_CLICK mode: pre-select seats in DOM so submit button is enabled BEFORE spin window.
+    // Also fallback to cmd.seat_labels if seat_mode === "CURRENT" but no seat is selected on this machine!
+    const fallbackLabels = Array.isArray(cmd.seat_labels)
+      ? cmd.seat_labels.map((s) => String(s).toUpperCase()).filter(Boolean)
+      : [];
+    const needSelect =
+      (cmd.seat_mode !== "CURRENT" && labels.length > 0) ||
+      (cmd.seat_mode === "CURRENT" && labels.length === 0 && fallbackLabels.length > 0);
+    const toSelect = labels.length > 0 ? labels : fallbackLabels;
+
+    if (needSelect && toSelect.length > 0) {
+      prep.seatCheck = await selectSeatsInDom(toSelect, cmd.showtime_id ?? null);
+      prep.resolvedSeatLabels = prep.seatCheck.selected || toSelect;
+    }
+
+    // Wait up to 250ms for React to re-render and enable submit button after selecting seat(s)
+    const waitEnd = Date.now() + 250;
+    while (Date.now() < waitEnd) {
+      prep.button = findBookingSubmitButton(cmd.custom_selector);
+      if (prep.button && !prep.button.disabled) break;
+      await new Promise((r) => setTimeout(r, 25));
     }
     prep.button = findBookingSubmitButton(cmd.custom_selector);
     if (!prep.button) {
       prep.ok = false;
-      prep.error = "SUBMIT_BTN_NOT_FOUND";
+      prep.error = "NO_BUTTON";
     }
     return prep;
   }
@@ -789,19 +860,40 @@
         return;
       }
     } else if (state.role === "NODE") {
-      // Wait up to 3.5s for Booking UI's submitBooking() to store the new request_id
-      const deadline = Date.now() + 3500;
+      // Wait up to 4s for Booking UI's submitBooking() to store the new request_id (or appear in /api/node/status)
+      const deadline = Date.now() + 4000;
+      let loops = 0;
       while (Date.now() < deadline && !requestId) {
         const cur = localStorage.getItem("dc_active_request_id");
         if (cur && cur !== prevJobId) {
           requestId = cur;
           break;
         }
+        loops += 1;
+        if (loops % 10 === 0) {
+          try {
+            const sr = await fetch("/api/node/status");
+            if (sr.ok) {
+              const sd = await sr.json();
+              const activeRes = (sd.resources || []).find((x) => x.active_request_id && x.active_request_id !== prevJobId);
+              if (activeRes) {
+                requestId = activeRes.active_request_id;
+                break;
+              }
+            }
+          } catch {
+            /* ignore */
+          }
+        }
         await new Promise((r) => setTimeout(r, 45));
       }
     }
 
     if (!requestId) {
+      emitFireReport(mode, {
+        ...baseReport,
+        outcome: "KHONG_TAO_DUOC_JOB",
+      });
       return;
     }
 
@@ -870,7 +962,7 @@
       state.reportsByClient = {};
     }
 
-    if (!shouldParticipate(cmd.target_node_ids)) {
+    if (!shouldParticipate(cmd.target_node_ids, cmd.target_client_ids)) {
       // Controller watches countdown too without clicking!
       if (state.role === "CONTROLLER" && mode === "LAN" && state.clockSync) {
         const targetPerf = cmd.fire_at_server_ms - state.clockSync.offsetMs;
@@ -998,11 +1090,24 @@
           }
         } else {
           const btn =
-            (prep && prep.button) || findBookingSubmitButton(cmd.custom_selector);
+            findBookingSubmitButton(cmd.custom_selector) || (prep && prep.button);
           if (!btn) {
             triggerStatus = "NO_BUTTON";
           } else if (btn.disabled) {
-            triggerStatus = "BUTTON_DISABLED";
+            const unavail = prep?.seatCheck?.unavailable || [];
+            const missing = prep?.seatCheck?.missing || [];
+            const btnTitle = (btn.getAttribute("title") || "").trim();
+            if (unavail.length > 0) {
+              triggerStatus = `GHE_DA_BAN(${unavail.join(",")})`;
+            } else if (missing.length > 0) {
+              triggerStatus = `KHONG_CO_GHE(${missing.join(",")})`;
+            } else if (getSelectedSeatLabels().length === 0) {
+              triggerStatus = "CHUA_CHON_GHE";
+            } else if (btnTitle && btnTitle !== "Gửi yêu cầu đặt vé") {
+              triggerStatus = `BI_CHAN: ${btnTitle.slice(0, 32)}`;
+            } else {
+              triggerStatus = "BUTTON_DISABLED";
+            }
           } else {
             btn.click();
             triggerStatus = state.role === "NODE" ? "PENDING" : "CLICKED";
@@ -1079,12 +1184,9 @@
         renderHud();
       });
 
-    // Ensure prepare starts immediately if delay is short
-    if (targetPerfMs - performance.now() <= 1300 && !preparedPromise) {
-      preparedPromise = prepareForFire(cmd).then((res) => {
-        preparedResult = res;
-        return res;
-      });
+    // Ensure prepare starts immediately if delay <= 5s (helps background tabs pre-select seats early!)
+    if (targetPerfMs - performance.now() <= 5000) {
+      handle.prepareNow();
     }
   }
 
@@ -2216,6 +2318,14 @@
 
     if (msg.type === "LOCAL_FIRE_COMMAND") {
       handleIncomingFireCommand(msg, "LOCAL_TABS");
+      sendResponse({ ok: true });
+      return false;
+    }
+
+    if (msg.type === "LOCAL_PREPARE") {
+      if (state.activeFire && state.activeFire.fireId === msg.fire_id) {
+        state.activeFire.handle.prepareNow();
+      }
       sendResponse({ ok: true });
       return false;
     }
