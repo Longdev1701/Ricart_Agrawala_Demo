@@ -480,7 +480,10 @@ pub async fn set_local_fault(
         )
     };
 
-    let prev_had_dead = state.fault.read().await.had_dead_crash;
+    let (prev_kind, prev_had_dead) = {
+        let f = state.fault.read().await;
+        (f.kind, f.had_dead_crash)
+    };
     // Bug #21: In STRICT_RA, forbid ANY exit from had_dead_crash (even with trigger_rejoin=false!)
     // until a coordinated DEMO_RESET creates a fresh run_id.
     if prev_had_dead && req.fault != FaultKind::Dead && mode == FaultMode::StrictRa {
@@ -535,8 +538,20 @@ pub async fn set_local_fault(
             p.last_heartbeat_at = now;
             p.suspected = false;
         }
+        let (is_synced_now, in_active_now) = {
+            let eng = lock_or_recover(&state.engine);
+            (
+                eng.membership.is_synced,
+                eng.membership.active_members.contains(&state.node_id()),
+            )
+        };
         state.push_local_log(clk, "RECOVERED", "Đã tắt sự cố cục bộ".into());
-        if (req.trigger_rejoin || prev_had_dead) && mode == FaultMode::FdLease {
+        let needs_rejoin = req.trigger_rejoin
+            || prev_had_dead
+            || prev_kind == FaultKind::Partition
+            || !is_synced_now
+            || !in_active_now;
+        if needs_rejoin && mode == FaultMode::FdLease {
             let st = Arc::clone(&state);
             tokio::spawn(async move {
                 start_dynamic_rejoin(st).await;
@@ -913,12 +928,18 @@ pub async fn internal_fd_heartbeat(
     }
 
     // Bug #07: Adopt higher epoch from Heartbeat ONLY when accompanied by valid Quorum Proof (>= 3 unique valid voters)!
+    // Skip adopting old-epoch exclusion heartbeats while already running Dynamic Re-join (`!is_synced`)
+    // so an in-flight Epoch N heartbeat never interrupts collecting Epoch N+1 JOIN_ACKs!
     let valid_members = new_members_set(&hb.active_members);
     let valid_voters = new_members_set(&hb.epoch_voters);
     if valid_members.len() >= MAJORITY_QUORUM && valid_voters.len() >= MAJORITY_QUORUM {
-        let (run_id, actions, self_excluded) = {
+        let (run_id, actions, should_trigger_rejoin) = {
             let mut eng = lock_or_recover(&state.engine);
-            if eng.membership.mode == FaultMode::FdLease && hb.epoch > eng.membership.epoch {
+            let was_synced = eng.membership.is_synced;
+            if eng.membership.mode == FaultMode::FdLease
+                && was_synced
+                && hb.epoch > eng.membership.epoch
+            {
                 let excluded = !valid_members.contains(&self_id);
                 let acts = eng.apply_epoch_change(
                     hb.epoch,
@@ -928,12 +949,19 @@ pub async fn internal_fd_heartbeat(
                 );
                 (eng.run_id.clone(), acts, excluded)
             } else {
+                if eng.membership.mode == FaultMode::FdLease
+                    && hb.epoch == eng.membership.epoch
+                    && valid_voters.len() > eng.membership.epoch_voters.len()
+                {
+                    eng.membership.epoch_voters = valid_voters;
+                }
                 (eng.run_id.clone(), Vec::new(), false)
             }
         };
         if !actions.is_empty() {
+            state.cached_epoch.store(hb.epoch, Ordering::Relaxed);
             state.dispatch_actions(run_id, actions);
-            if self_excluded {
+            if should_trigger_rejoin {
                 let st = Arc::clone(&state);
                 tokio::spawn(async move {
                     start_dynamic_rejoin(st).await;
@@ -1081,12 +1109,13 @@ pub async fn internal_fd_epoch_commit(
             .into_response();
     }
 
-    let (run_id, clk, actions, self_excluded) = {
+    let (run_id, clk, actions, should_trigger_rejoin) = {
         let mut eng = lock_or_recover(&state.engine);
+        let was_synced = eng.membership.is_synced;
         if eng.membership.mode == FaultMode::FdLease
             && commit.committed_epoch > eng.membership.epoch
         {
-            let excluded = !valid_members.contains(&self_id);
+            let excluded = was_synced && !valid_members.contains(&self_id);
             let acts = eng.apply_epoch_change(
                 commit.committed_epoch,
                 valid_members,
@@ -1112,7 +1141,7 @@ pub async fn internal_fd_epoch_commit(
             ),
         );
         state.dispatch_actions(run_id, actions);
-        if self_excluded {
+        if should_trigger_rejoin {
             let st = Arc::clone(&state);
             tokio::spawn(async move {
                 start_dynamic_rejoin(st).await;
@@ -1145,7 +1174,16 @@ pub async fn internal_fd_join(
     if fault_snap.is_dead() || fault_snap.blocks_peer(join_msg.joining_node) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if !state.has_live_quorum().await {
+    // Clear suspected state for the joining node FIRST (receiving JOIN proves it is alive!)
+    // so a 2-alive + 1-reviving cluster (>= 3 majority) never deadlocks on has_live_quorum!
+    if let Some(p) = state.peers.write().await.get_mut(&join_msg.joining_node) {
+        p.last_heartbeat_at = Instant::now();
+        p.suspected = false;
+    }
+    if !state
+        .has_live_quorum_with(Some(join_msg.joining_node))
+        .await
+    {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "PARTITION_BLOCKED_MINORITY" })),
@@ -1169,17 +1207,13 @@ pub async fn internal_fd_join(
         }
     };
 
-    if let Some(p) = state.peers.write().await.get_mut(&join_msg.joining_node) {
-        p.last_heartbeat_at = Instant::now();
-        p.suspected = false;
-    }
-
+    state.cached_epoch.store(ack.epoch, Ordering::Relaxed);
     state.push_local_log(
         ack.clock,
         "JOIN_ACK",
         format!(
-            "Bước 2: Nhận JOIN({}) → Epoch {}, gửi JOIN_ACK trước rồi mới gửi REQUEST bù",
-            join_msg.joining_node, ack.epoch
+            "Bước 2: Nhận JOIN({}) → Epoch {}, gửi JOIN_ACK tới N{} trước rồi mới gửi REQUEST bù",
+            join_msg.joining_node, ack.epoch, join_msg.joining_node
         ),
     );
 
@@ -1236,28 +1270,44 @@ pub async fn internal_fd_join_ack(
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
 
-    let (actions, run_id, became_synced, clk, ep) = {
+    let (actions, run_id, was_synced, became_synced, clk, ep, ack_count) = {
         let mut eng = lock_or_recover(&state.engine);
-        let was_synced = eng.membership.is_synced;
+        let prev_synced = eng.membership.is_synced;
         let acts = eng.on_join_ack(&ack);
         (
             acts,
             eng.run_id.clone(),
-            !was_synced && eng.membership.is_synced,
+            prev_synced,
+            !prev_synced && eng.membership.is_synced,
             eng.clock.value(),
             eng.membership.epoch,
+            eng.membership.join_acks.len(),
         )
     };
     if let Some(p) = state.peers.write().await.get_mut(&ack.sender_id) {
         p.last_heartbeat_at = Instant::now();
         p.suspected = false;
     }
+    state.cached_epoch.store(ep, Ordering::Relaxed);
     if became_synced {
-        state.cached_epoch.store(ep, Ordering::Relaxed);
         state.push_local_log(
             clk,
             "SYNCED",
-            format!("Bước 3–4: Đủ JOIN_ACK → Clock={clk}, Epoch={ep}, bật is_synced=true!"),
+            format!(
+                "Bước 3–4: Nhận đủ {ack_count}/{} JOIN_ACK (mới nhất từ N{}) → Clock={clk}, Epoch={ep}, bật is_synced=true!",
+                MAJORITY_QUORUM - 1,
+                ack.sender_id
+            ),
+        );
+    } else if !was_synced {
+        state.push_local_log(
+            clk,
+            "JOIN_ACK",
+            format!(
+                "Bước 3: Nhận JOIN_ACK từ N{} (Ep {ep}, clk={clk}) — tiến độ {ack_count}/{} ACK",
+                ack.sender_id,
+                MAJORITY_QUORUM - 1
+            ),
         );
     }
     state.dispatch_actions(run_id, actions);

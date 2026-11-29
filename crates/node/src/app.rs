@@ -84,6 +84,7 @@ pub struct AppState {
     pub peers_version: AtomicU64,
     pub cached_epoch: AtomicU64,
     pub epoch_propose_inflight: AtomicBool,
+    pub rejoin_inflight: AtomicBool,
     pub fd_started_at: StdMutex<Instant>,
     pub http: Client,
     pub storage: StorageClient,
@@ -184,6 +185,7 @@ impl AppState {
             peers_version: AtomicU64::new(0),
             cached_epoch: AtomicU64::new(1),
             epoch_propose_inflight: AtomicBool::new(false),
+            rejoin_inflight: AtomicBool::new(false),
             fd_started_at: StdMutex::new(now),
             http,
             storage,
@@ -327,10 +329,15 @@ impl AppState {
         let _ = self.outbound_barrier.send(hold);
     }
 
-    /// Real live-quorum check for FD_LEASE (#08):
-    /// After the initial FD warmup window, checks `1 + count(active peers where !suspected) >= MAJORITY_QUORUM`
-    /// so an isolated minority partition genuinely enters `PARTITION_BLOCKED`.
     pub async fn has_live_quorum(&self) -> bool {
+        self.has_live_quorum_with(None).await
+    }
+
+    /// Real live-quorum check for FD_LEASE (#08):
+    /// Optionally counts a reviving `joining_node` (whose `JOIN` just proved it is alive!)
+    /// so a 2-alive cluster + 1 reviving peer (total 3/4) breaks the catch-22 deadlock on Re-join,
+    /// while an isolated 1-node minority (1 + 1 = 2 < 3) remains safely blocked!
+    pub async fn has_live_quorum_with(&self, joining_node: Option<NodeId>) -> bool {
         let self_id = self.node_id();
         let (mode, is_synced, active_members, suspect_ms) = {
             let eng = lock_or_recover(&self.engine);
@@ -355,12 +362,19 @@ impl AppState {
             return true;
         }
         let peers = self.peers.read().await;
-        let alive_others = active_members
+        let mut alive_set: BTreeSet<NodeId> = active_members
             .iter()
-            .filter(|&&id| id != self_id)
+            .copied()
+            .filter(|&id| id != self_id)
             .filter(|id| peers.get(id).map(|p| !p.suspected).unwrap_or(false))
-            .count();
-        1 + alive_others >= MAJORITY_QUORUM
+            .collect();
+        alive_set.insert(self_id);
+        if let Some(jn) = joining_node {
+            if (1..=4).contains(&jn) {
+                alive_set.insert(jn);
+            }
+        }
+        alive_set.len() >= MAJORITY_QUORUM
     }
 
     /// Coordinated full RAM reset in safe order (#11, #18, #22, #63):

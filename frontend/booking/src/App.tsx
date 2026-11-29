@@ -599,7 +599,11 @@ export default function App() {
       );
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        setActionNotice({ kind: "err", text: `Không thể đổi sự cố: ${err.error}` });
+        const friendly =
+          err.error === "REJOIN_NOT_ALLOWED_IN_STRICT_RA"
+            ? "RA thường (STRICT_RA) KHÔNG cho phép tái gia nhập sau khi DEAD — hãy chuyển sang chế độ FD_LEASE hoặc bấm 'Reset cụm' trên Monitor!"
+            : `Không thể đổi sự cố: ${err.error}`;
+        setActionNotice({ kind: "err", text: friendly });
       } else {
         setActionNotice({
           kind: "ok",
@@ -1573,8 +1577,17 @@ export default function App() {
               <button
                 type="button"
                 className="btn success"
-                disabled={status.active_fault === "NONE" && status.is_synced}
+                disabled={
+                  status.active_fault === "NONE" &&
+                  status.is_synced &&
+                  status.active_members.includes(status.node_id)
+                }
                 onClick={() => triggerFault("NONE", true)}
+                title={
+                  status.fault_mode === "STRICT_RA"
+                    ? "RA thường (STRICT_RA) không hỗ trợ Re-join sau khi DEAD — cần FD_LEASE hoặc Reset cụm"
+                    : "Chạy giao thức Dynamic Re-join 4 bước để đồng bộ Clock & Epoch vào lại cụm"
+                }
               >
                 🔄 Tái gia nhập (Re-join)
               </button>

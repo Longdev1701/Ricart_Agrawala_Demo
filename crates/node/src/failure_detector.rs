@@ -431,12 +431,29 @@ async fn propose_epoch_exclusion(state: &Arc<AppState>, suspected_peer: NodeId, 
     }
 }
 
+struct RejoinInflightGuard(Arc<AppState>);
+impl Drop for RejoinInflightGuard {
+    fn drop(&mut self) {
+        self.0.rejoin_inflight.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Runs Dynamic Re-join Protocol Step 1 -> resets stale FD timestamps and broadcasts `JOIN(k)`
 /// with bounded retry until `is_synced == true` (#23).
+/// Serialized with `rejoin_inflight` so late Epoch heartbeats never spawn a duplicate loop
+/// that wipes `join_acks` mid-rejoin!
 pub async fn start_dynamic_rejoin(state: Arc<AppState>) {
     if state.fault.read().await.is_dead() {
         return;
     }
+    if state
+        .rejoin_inflight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
+    let _guard = RejoinInflightGuard(Arc::clone(&state));
 
     // Reset stale heartbeat timers so the reviving node does not falsely suspect alive peers (#23)
     let now = Instant::now();
@@ -467,7 +484,7 @@ pub async fn start_dynamic_rejoin(state: Arc<AppState>) {
     state.dispatch_actions(run_id.clone(), actions);
 
     // Retry JOIN periodically until synced, session changes, or fault becomes DEAD (#23)
-    for attempt in 0u32..15 {
+    for attempt in 0u32..20 {
         let (still_needs_sync, still_fd) = {
             let eng = lock_or_recover(&state.engine);
             (
@@ -491,6 +508,16 @@ pub async fn start_dynamic_rejoin(state: Arc<AppState>) {
             .map(|(&id, p)| (id, p.url.clone()))
             .collect();
 
+        if peers.is_empty() {
+            state.push_local_log(
+                clk,
+                "JOIN_ERR",
+                "Không có peer nào trong danh bạ LAN để gửi JOIN — kiểm tra kết nối Monitor!"
+                    .into(),
+            );
+            return;
+        }
+
         let self_id = state.node_id();
         for (peer_id, url) in peers {
             if fault_snap.blocks_peer(peer_id) {
@@ -501,20 +528,47 @@ pub async fn start_dynamic_rejoin(state: Arc<AppState>) {
                 joining_node: self_id,
                 receiver_id: peer_id,
             };
-            let http = state.http.clone();
-            let token = state.config.internal_token.clone();
+            let st_clone = Arc::clone(&state);
             tokio::spawn(async move {
-                let _ = http
+                let res = st_clone
+                    .http
                     .post(format!("{url}/internal/fd/join"))
-                    .header(INTERNAL_TOKEN_HEADER, &token)
+                    .header(INTERNAL_TOKEN_HEADER, &st_clone.config.internal_token)
                     .json(&msg)
                     .timeout(Duration::from_millis(1500))
                     .send()
                     .await;
+                let log_now = matches!(attempt, 0 | 3 | 8 | 15);
+                match res {
+                    Ok(r) if r.status().is_success() => {}
+                    Ok(r) if log_now => {
+                        let status_code = r.status();
+                        let body = r.text().await.unwrap_or_default();
+                        let c = lock_or_recover(&st_clone.engine).clock.value();
+                        st_clone.push_local_log(
+                            c,
+                            "JOIN_ERR",
+                            format!(
+                                "Gửi JOIN({self_id}) → N{peer_id} bị từ chối HTTP {status_code} ({body}) — thử lại..."
+                            ),
+                        );
+                    }
+                    Err(e) if log_now => {
+                        let c = lock_or_recover(&st_clone.engine).clock.value();
+                        st_clone.push_local_log(
+                            c,
+                            "JOIN_ERR",
+                            format!(
+                                "Không gửi được JOIN({self_id}) → N{peer_id} ({url}): {e} — thử lại..."
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
             });
         }
 
-        if attempt < 14 {
+        if attempt < 19 {
             sleep(Duration::from_millis(1200)).await;
         }
     }

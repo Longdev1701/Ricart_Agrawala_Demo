@@ -1035,8 +1035,8 @@ impl RaEngine {
             }
             self.membership.active_members.insert(joining_node);
             self.membership.epoch += 1;
-            // Voters will reach >= 3 once joining_node collects majority JOIN_ACKs (#07/#12).
-            self.membership.epoch_voters = [self.self_id, joining_node].into_iter().collect();
+            // Preserve majority quorum proof (>= 3) so lagging peers can also converge via Heartbeat.
+            self.membership.epoch_voters = self.membership.active_members.clone();
         }
 
         let epoch = self.membership.epoch;
