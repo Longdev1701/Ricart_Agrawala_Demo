@@ -98,7 +98,7 @@ pub async fn send_request_with_retry(state: Arc<AppState>, req: RaRequest) {
             .post(&endpoint)
             .header(INTERNAL_TOKEN_HEADER, &state.config.internal_token)
             .json(&req)
-            .timeout(Duration::from_millis(1800))
+            .timeout(Duration::from_millis(3000))
             .send()
             .await;
 
@@ -227,7 +227,7 @@ pub async fn send_reply_with_retry(state: Arc<AppState>, reply: RaReply, is_repl
             .post(&endpoint)
             .header(INTERNAL_TOKEN_HEADER, &state.config.internal_token)
             .json(&reply)
-            .timeout(Duration::from_millis(1800))
+            .timeout(Duration::from_millis(3000))
             .send()
             .await;
 

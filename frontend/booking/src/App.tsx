@@ -799,36 +799,36 @@ export default function App() {
     });
     switch (j.status) {
       case "QUEUED":
-        return `${prefix}🕒 Đã vào hàng đợi cục bộ (QUEUED)...`;
+        return `${prefix}[QUEUE] Đã vào hàng đợi cục bộ (QUEUED)...`;
       case "WAITING":
-        return `${prefix}⏳ Đang xin quyền CS (${j.replies_received}/${j.replies_expected} REPLY)...`;
+        return `${prefix}[WAIT] Đang xin quyền CS (${j.replies_received}/${j.replies_expected} REPLY)...`;
       case "BLOCKED":
         if (status?.fault_mode === "STRICT_RA") {
           return offlinePending.length > 0
-            ? `${prefix}🔒 TREO VĨNH VIỄN (RA THƯỜNG) — N${offlinePending.join(",N")} đã sập, thiếu REPLY!`
-            : `${prefix}⏳ BLOCKED (RA THƯỜNG) — Chờ peer thoát CS (nếu peer sập trong CS sẽ treo!)`;
+            ? `${prefix}[TREO] TREO VĨNH VIỄN (RA THƯỜNG) — N${offlinePending.join(",N")} đã sập, thiếu REPLY!`
+            : `${prefix}[BLOCKED] (RA THƯỜNG) — Chờ peer thoát CS (nếu peer sập trong CS sẽ treo!)`;
         }
-        return `${prefix}⏳ FD_LEASE đang chờ Heartbeat FD + Lease TTL → đổi Epoch ≥3/4...`;
+        return `${prefix}[FD_LEASE] đang chờ Heartbeat FD + Lease TTL → đổi Epoch ≥3/4...`;
       case "PROCESSING":
         return status?.fault_mode === "RA_OFF"
-          ? `${prefix}⚡ Đang ghi thẳng Storage (RA_OFF)...`
-          : `${prefix}🔓 HELD — Fence #${j.fencing_token ?? 0}${j.lease_remaining_ms != null ? ` • Lease ${(j.lease_remaining_ms / 1000).toFixed(1)}s` : ""}`;
+          ? `${prefix}[RA_OFF] Đang ghi thẳng Storage (RA_OFF)...`
+          : `${prefix}[HELD] — Fence #${j.fencing_token ?? 0}${j.lease_remaining_ms != null ? ` • Lease ${(j.lease_remaining_ms / 1000).toFixed(1)}s` : ""}`;
       case "SUCCESS": {
         const tks = j.tickets && j.tickets.length > 0 ? j.tickets : j.ticket ? [j.ticket] : [];
         return tks.length > 1
-          ? `${prefix}✅ Đã COMMIT cả cụm ${tks.length} ghế thành công!`
-          : `${prefix}✅ Vé ${j.ticket?.ticket_id.slice(0, 8) ?? ""} đã COMMIT!`;
+          ? `${prefix}[OK] Đã COMMIT cả cụm ${tks.length} ghế thành công!`
+          : `${prefix}[OK] Vé ${j.ticket?.ticket_id.slice(0, 8) ?? ""} đã COMMIT!`;
       }
       case "SEAT_TAKEN":
         return resList.length > 1
-          ? `${prefix}❌ TỪ CHỐI CẢ CỤM (0 ghế đặt) — Đã bị đặt: ${(j.taken_seats ?? []).join(", ") || "có ghế trùng"}`
-          : `${prefix}❌ Ghế đã bán (SEAT_TAKEN)`;
+          ? `${prefix}[TỪ CHỐI] CẢ CỤM (0 ghế đặt) — Đã bị đặt: ${(j.taken_seats ?? []).join(", ") || "có ghế trùng"}`
+          : `${prefix}[HẾT GHẾ] Ghế đã bán (SEAT_TAKEN)`;
       case "PARTITION_BLOCKED":
-        return `${prefix}✂️ Bị chặn an toàn (PARTITION_BLOCKED${j.error_code ? `: ${j.error_code}` : ""})`;
+        return `${prefix}[PARTITION] Bị chặn an toàn (PARTITION_BLOCKED${j.error_code ? `: ${j.error_code}` : ""})`;
       case "SYNCING":
-        return `${prefix}🔄 Đang đồng bộ Dynamic Re-join (SYNCING${j.error_code ? `: ${j.error_code}` : ""})`;
+        return `${prefix}[SYNC] Đang đồng bộ Dynamic Re-join (SYNCING${j.error_code ? `: ${j.error_code}` : ""})`;
       case "FAILED":
-        return `${prefix}💥 Thất bại (${j.error_code ?? "FAILED"})`;
+        return `${prefix}[LỖI] Thất bại (${j.error_code ?? "FAILED"})`;
     }
   };
 
@@ -836,7 +836,7 @@ export default function App() {
     <div className="app-shell">
       <div className="header">
         <div className="row-flex">
-          <span style={{ fontWeight: 800, fontSize: 14 }}>🎬 DISTRIBUTED CINEMA — BOOKING CLIENT</span>
+          <span style={{ fontWeight: 800, fontSize: 14 }}>DISTRIBUTED CINEMA — BOOKING CLIENT</span>
           <span className="pill pill-held mono">
             Node {status ? String(status.node_id).padStart(2, "0") : "—"}
             {status?.node_label ? ` • ${status.node_label}` : ""}
@@ -845,7 +845,7 @@ export default function App() {
           <span className="pill pill-epoch mono">Epoch {status?.epoch ?? "—"}</span>
           {/* Bug #85: Separate loading badge when !status */}
           {!status ? (
-            <span className="pill mono">⏳ Đang kết nối Node...</span>
+            <span className="pill mono">Đang kết nối Node...</span>
           ) : (
             <span
               className={`pill mono ${
@@ -857,10 +857,10 @@ export default function App() {
               }`}
             >
               {status.fault_mode === "RA_OFF"
-                ? "⚡ TẮT RA (HB OFF)"
+                ? "TẮT RA (HB OFF)"
                 : status.fault_mode === "STRICT_RA"
-                ? "📘 RA THƯỜNG (HB OFF)"
-                : "🛡️ FD_LEASE (HB ON)"}
+                ? "RA THƯỜNG (HB OFF)"
+                : "FD_LEASE (HB ON)"}
             </span>
           )}
           <span className="pill mono">Run: {status?.run_id ?? "..."}</span>
@@ -888,7 +888,7 @@ export default function App() {
                 : "Kết nối Node này với Laptop 5 (Monitor)"
             }
           >
-            {status?.cluster_connected ? `🟢 ${status.monitor_url.replace(/^https?:\/\//, "")}` : "🔗 Kết nối Monitor"}
+            {status?.cluster_connected ? `ONLINE: ${status.monitor_url.replace(/^https?:\/\//, "")}` : "Kết nối Monitor"}
           </button>
           {status?.demo_fault_controls && (
             <button
@@ -900,18 +900,18 @@ export default function App() {
                 setCsModalOpen(true);
               }}
             >
-              ⚙️ CS: {status.cs_mode === "MANUAL_HOLD" ? "Giữ tay" : `${(status.cs_hold_ms / 1000).toFixed(1)}s`}
+              CS: {status.cs_mode === "MANUAL_HOLD" ? "Giữ tay" : `${(status.cs_hold_ms / 1000).toFixed(1)}s`}
             </button>
           )}
           <button className="btn" onClick={() => setLight((v) => !v)}>
-            {light ? "🌙 Tối" : "☀️ Sáng"}
+            {light ? "Giao diện Tối" : "Giao diện Sáng"}
           </button>
         </div>
       </div>
 
       {apiError && (
         <div className="pill pill-sold" style={{ borderRadius: 8, padding: "4px 10px" }}>
-          ⚠️ {apiError}
+          Cảnh báo: {apiError}
         </div>
       )}
       {actionNotice && (
@@ -919,14 +919,14 @@ export default function App() {
           className={`pill ${actionNotice.kind === "err" ? "pill-sold" : "pill-held"}`}
           style={{ borderRadius: 8, padding: "4px 10px", justifyContent: "space-between", width: "100%" }}
         >
-          <span>{actionNotice.kind === "err" ? "⚠️" : "✅"} {actionNotice.text}</span>
+          <span>{actionNotice.kind === "err" ? "[LỖI]" : "[OK]"} {actionNotice.text}</span>
           <button
             className="btn"
             style={{ padding: "1px 6px", fontSize: 10 }}
             onClick={() => setActionNotice(null)}
             aria-label="Đóng thông báo"
           >
-            ✕
+            x
           </button>
         </div>
       )}
@@ -956,7 +956,7 @@ export default function App() {
                 </div>
                 <div style={{ fontSize: 10.5, color: "var(--muted)" }}>
                   {st.room_name}
-                  {tStr ? ` • 🕒 ${tStr}` : ""} • <b>{fmtVnd(st.price_vnd)}</b>
+                  {tStr ? ` • ${tStr}` : ""} • <b>{fmtVnd(st.price_vnd)}</b>
                 </div>
                 {mv && (
                   <div style={{ fontSize: 9.5, color: "var(--muted)" }}>
@@ -973,7 +973,7 @@ export default function App() {
         <div className="card seat-card">
           <div className="card-header">
             <div className="card-title">
-              🪑 Sơ đồ ghế — {activeShowtime?.room_name ?? "Chưa chọn suất"} • Suất #{selectedShowtimeId ?? "—"} (Mỗi ghế 1 CS RA độc lập)
+              Sơ đồ ghế — {activeShowtime?.room_name ?? "Chưa chọn suất"} • Suất #{selectedShowtimeId ?? "—"} (Mỗi ghế 1 CS RA độc lập)
             </div>
             <span style={{ fontSize: 10, color: "var(--muted)" }}>Chọn nhiều ghế cùng lúc</span>
           </div>
@@ -1034,8 +1034,8 @@ export default function App() {
                     ? "TRÙNG!"
                     : isSold
                     ? isMineSold
-                      ? "Bạn✓"
-                      : `N${s.ticket?.booked_by_node ?? "?"}✓`
+                      ? "Bạn"
+                      : `N${s.ticket?.booked_by_node ?? "?"}`
                     : isSeatHeld
                     ? status?.fault_mode === "RA_OFF"
                       ? "WRITE"
@@ -1045,7 +1045,7 @@ export default function App() {
                       ? "BLOCK"
                       : `W ${seatJob?.replies_received ?? 0}/${seatJob?.replies_expected ?? status?.replies_expected ?? 3}`
                     : isPicked
-                    ? "Chọn ✓"
+                    ? "Đã chọn"
                     : "Trống";
                   return (
                     <button
@@ -1079,7 +1079,7 @@ export default function App() {
 
         <div className="card">
           <div className="card-header">
-            <div className="card-title">🎫 Đặt vé &amp; Tiến trình Ricart–Agrawala (Độc lập từng ghế)</div>
+            <div className="card-title">Đặt vé &amp; Tiến trình Ricart–Agrawala (Độc lập từng ghế)</div>
             <span className={`pill mono ${statusPillMeta(job?.status)}`}>{job?.status ?? "IDLE"}</span>
           </div>
 
@@ -1098,20 +1098,36 @@ export default function App() {
               />
             </div>
             <div style={{ border: "1px solid var(--border)", borderRadius: 7, padding: "4px 8px", overflow: "hidden" }}>
-              <div style={{ fontSize: 9.5, color: "var(--muted)", display: "flex", justifyContent: "space-between" }}>
+              <div style={{ fontSize: 9.5, color: "var(--muted)", display: "flex", justifyContent: "space-between", gap: 4 }}>
                 <span>Ghế chọn ({selectedSeats.length})</span>
-                {selectedSeats.length > 0 && (
+                <span style={{ display: "inline-flex", gap: 6 }}>
                   <button
                     type="button"
-                    style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--req)", fontSize: 9.5, fontWeight: 700 }}
-                    onClick={() => setSelectedSeatIds([])}
+                    style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--held)", fontSize: 9.5, fontWeight: 700 }}
+                    onClick={() => {
+                      const avail = seats.filter((s) => s.status === "AVAILABLE").map((s) => s.seat_id);
+                      setSelectedSeatIds(avail);
+                    }}
                   >
-                    Xóa
+                    Chọn hết
                   </button>
-                )}
+                  {selectedSeats.length > 0 && (
+                    <button
+                      type="button"
+                      style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--req)", fontSize: 9.5, fontWeight: 700 }}
+                      onClick={() => setSelectedSeatIds([])}
+                    >
+                      Xóa
+                    </button>
+                  )}
+                </span>
               </div>
               <div className="mono" style={{ fontWeight: 800, color: "var(--req)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
-                {selectedSeats.length > 0 ? selectedSeats.map((s) => s.label).join(", ") : "—"}
+                {selectedSeats.length > 0
+                  ? selectedSeats.length > 8
+                    ? `${selectedSeats.slice(0, 6).map((s) => s.label).join(", ")}... (${selectedSeats.length} ghế)`
+                    : selectedSeats.map((s) => s.label).join(", ")
+                  : "-"}
               </div>
             </div>
             <div style={{ border: "1px solid var(--border)", borderRadius: 7, padding: "4px 8px" }}>
@@ -1132,16 +1148,16 @@ export default function App() {
               onClick={submitBooking}
             >
               {bookingBlockReason
-                ? `⛔ ${bookingBlockReason}`
+                ? `${bookingBlockReason}`
                 : status?.fault_mode === "RA_OFF"
-                ? `⚡ Đặt ${selectedSeats.length || 1} ghế trực tiếp (RA_OFF — 0 REQUEST)`
+                ? `Đặt ${selectedSeats.length || 1} ghế trực tiếp (RA_OFF — 0 REQUEST)`
                 : selectedSeats.length > 1
-                ? `🎟️ Đặt cụm ${selectedSeats.length} ghế nguyên tử (All-or-Nothing • ${status?.replies_expected ?? 3} Peer)`
-                : `🎟️ Xác nhận đặt vé (Gửi REQUEST tới ${status?.replies_expected ?? 3} Peer)`}
+                ? `Đặt cụm ${selectedSeats.length} ghế nguyên tử (All-or-Nothing • ${status?.replies_expected ?? 3} Peer)`
+                : `Xác nhận đặt vé (Gửi REQUEST tới ${status?.replies_expected ?? 3} Peer)`}
             </button>
             {isHeldNow && (
               <button type="button" className="btn success" onClick={releaseCs}>
-                ✅ Commit &amp; Thoát CS
+                Commit &amp; Thoát CS
               </button>
             )}
           </div>
@@ -1156,20 +1172,20 @@ export default function App() {
                 const active = job?.request_id === jid;
                 const icon =
                   rec.status === "SUCCESS"
-                    ? "✅"
+                    ? "[OK]"
                     : rec.status === "SEAT_TAKEN"
-                    ? "❌"
+                    ? "[X]"
                     : rec.status === "PROCESSING"
-                    ? "🔓"
+                    ? "[CS]"
                     : rec.status === "BLOCKED"
-                    ? "⚠️"
+                    ? "[BLK]"
                     : rec.status === "PARTITION_BLOCKED"
-                    ? "✂️"
+                    ? "[NET]"
                     : rec.status === "SYNCING"
-                    ? "🔄"
+                    ? "[SYNC]"
                     : rec.status === "FAILED"
-                    ? "💥"
-                    : "⏳";
+                    ? "[ERR]"
+                    : "[...]";
                 const cls =
                   rec.status === "SUCCESS" || rec.status === "PROCESSING"
                     ? "success"
@@ -1225,16 +1241,16 @@ export default function App() {
               return (
                 <div className="ra-steps mono">
                   <div className={`ra-step ${s1}`} title="Phát REQUEST mang Lamport Timestamp tới tất cả Peer">
-                    ① REQUEST{job?.request_ts != null ? ` (ts=${job.request_ts})` : ""}
+                    1. REQUEST{job?.request_ts != null ? ` (ts=${job.request_ts})` : ""}
                   </div>
                   <div className={`ra-step ${s2}`} title="Thu thập đủ REPLY từ mọi Peer đang hoạt động">
-                    ② REPLY {job ? `${job.replies_received}/${job.replies_expected}` : `0/${status?.replies_expected ?? 3}`}
+                    2. REPLY {job ? `${job.replies_received}/${job.replies_expected}` : `0/${status?.replies_expected ?? 3}`}
                   </div>
                   <div className={`ra-step ${s3}`} title="Vào vùng găng (HELD) & ghi giao dịch PostgreSQL">
-                    ③ CS HELD{job?.lease_remaining_ms != null ? ` ${(job.lease_remaining_ms / 1000).toFixed(1)}s` : ""}
+                    3. CS HELD{job?.lease_remaining_ms != null ? ` ${(job.lease_remaining_ms / 1000).toFixed(1)}s` : ""}
                   </div>
                   <div className={`ra-step ${s4}`} title="Thoát CS và xả REPLY đã hoãn cho các Peer đang đợi">
-                    ④ EXIT &amp; Xả
+                    4. EXIT &amp; Xả
                   </div>
                 </div>
               );
@@ -1305,7 +1321,7 @@ export default function App() {
                   : excl
                   ? "LOẠI"
                   : suspected
-                  ? "⚠ FD"
+                  ? "FD?"
                   : ph && !ph.reachable
                   ? "OFF"
                   : ph?.rtt_ms != null
@@ -1319,19 +1335,19 @@ export default function App() {
                   ? "Bỏ qua (RA_OFF)"
                   : got
                   ? batchRes.length > 1
-                    ? `✅ Đã REPLY (${batchRes.length}/${batchRes.length})`
-                    : "✅ Đã nhận REPLY"
+                    ? `Đã REPLY (${batchRes.length}/${batchRes.length})`
+                    : "Đã nhận REPLY"
                   : focusedPending
                   ? suspected
-                    ? "⚠ Nghi sập (chờ FD)"
+                    ? "Nghi sập (chờ FD)"
                     : ph && !ph.reachable
-                    ? "💀 Không trả REPLY"
+                    ? "Không trả REPLY"
                     : batchRes.length > 1
-                    ? `⏳ Chờ REP (${repliedSeatCount}/${batchRes.length})`
-                    : "⏳ Đang chờ REPLY..."
+                    ? `Chờ REP (${repliedSeatCount}/${batchRes.length})`
+                    : "Đang chờ REPLY..."
                   : ph && !ph.reachable
-                  ? "✗ Mất kết nối"
-                  : "🟢 Sẵn sàng";
+                  ? "Mất kết nối"
+                  : "Sẵn sàng";
                 return (
                   <div key={p} className={`peer-chip ${cls}`}>
                     <div className="peer-chip-top">
@@ -1341,7 +1357,7 @@ export default function App() {
                     <div className="peer-chip-sub">{subStatus}</div>
                     {peerDeferredSeats.length > 0 && (
                       <div className="peer-chip-defer">
-                        ⏸ Hoãn: {peerDeferredSeats.join(",")}
+                        Hoãn: {peerDeferredSeats.join(",")}
                       </div>
                     )}
                   </div>
@@ -1351,7 +1367,7 @@ export default function App() {
 
             {deferredEntries.length > 0 && (
               <div className="defer-banner mono">
-                ⏸️ Đang giữ CS — Hoãn REPLY của:{" "}
+                Đang giữ CS — Hoãn REPLY của:{" "}
                 {deferredEntries.map((d) => `N${d.peerId}(${d.seatLabel})`).join(", ")} (tự xả khi thoát CS)
               </div>
             )}
@@ -1359,7 +1375,7 @@ export default function App() {
 
           <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexShrink: 0 }}>
             <div style={{ fontSize: 10, fontWeight: 800, color: "var(--muted)", textTransform: "uppercase" }}>
-              📜 Log RA / REPLY / FD cục bộ ({filteredLogs.length}/{status?.local_ra_logs.length ?? 0})
+              Log RA / REPLY / FD cục bộ ({filteredLogs.length}/{status?.local_ra_logs.length ?? 0})
             </div>
             <div className="log-filters mono">
               {(
@@ -1430,8 +1446,8 @@ export default function App() {
             >
               <div style={{ fontWeight: 800, color: status?.fault_mode === "STRICT_RA" ? "var(--sold)" : "var(--wanted)" }}>
                 {status?.fault_mode === "STRICT_RA"
-                  ? "🔒 RA THƯỜNG (1981) ĐANG TREO CHỜ ĐỦ REPLY (STRICT_RA)"
-                  : "⏳ RA NÂNG CAO (FD_LEASE) ĐANG CHỜ TỰ PHỤC HỒI"}
+                  ? "RA THƯỜNG (1981) ĐANG TREO CHỜ ĐỦ REPLY (STRICT_RA)"
+                  : "RA NÂNG CAO (FD_LEASE) ĐANG CHỜ TỰ PHỤC HỒI"}
               </div>
               <div style={{ fontSize: 11 }}>
                 {status?.fault_mode === "STRICT_RA"
@@ -1444,18 +1460,23 @@ export default function App() {
             const committed = job.tickets && job.tickets.length > 0 ? job.tickets : job.ticket ? [job.ticket] : [];
             const first = committed[0];
             const totalPrice = committed.reduce((acc, t) => acc + t.price_vnd, 0);
+            const fullSeatList = committed.map((t) => t.seat_label).join(", ");
+            const seatSummary =
+              committed.length > 10
+                ? `${committed.slice(0, 8).map((t) => t.seat_label).join(", ")}... (tổng ${committed.length} ghế)`
+                : fullSeatList;
             return (
               <div style={{ border: "1.5px dashed var(--held)", borderRadius: 8, padding: "6px 10px", background: "rgba(34,197,94,0.12)", flexShrink: 0 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, color: "var(--held)" }}>
                   <span>
-                    🎟️ {committed.length > 1 ? `CỤM ${committed.length} VÉ ĐIỆN TỬ` : "VÉ ĐIỆN TỬ"} — {first.ticket_id.slice(0, 8).toUpperCase()}
+                    {committed.length > 1 ? `CỤM ${committed.length} VÉ ĐIỆN TỬ` : "VÉ ĐIỆN TỬ"} — {first.ticket_id.slice(0, 8).toUpperCase()}
                   </span>
-                  <span className="mono">PG COMMITTED ✓</span>
+                  <span className="mono">PG COMMITTED</span>
                 </div>
-                <div style={{ fontSize: 11 }}>
+                <div style={{ fontSize: 11 }} title={fullSeatList}>
                   {ticketShowtime?.movie_title ?? `Suất #${first.showtime_id}`}
                   {ticketShowtime?.starts_at ? ` (${fmtStartTime(ticketShowtime.starts_at)})` : ""} • Ghế{" "}
-                  <b>{committed.map((t) => t.seat_label).join(", ")}</b> • {first.customer_name} •{" "}
+                  <b>{seatSummary}</b> • {first.customer_name} •{" "}
                   <b>{fmtVnd(totalPrice)}</b>
                 </div>
               </div>
@@ -1465,8 +1486,8 @@ export default function App() {
             <div style={{ border: "1.5px dashed var(--sold)", borderRadius: 8, padding: "6px 10px", background: "rgba(239,68,68,0.12)", flexShrink: 0 }}>
               <div style={{ fontWeight: 800, color: "var(--sold)" }}>
                 {jobResources(job).length > 1
-                  ? `❌ TỪ CHỐI TOÀN BỘ CỤM ${jobResources(job).length} GHẾ (ALL-OR-NOTHING — 0 GHẾ ĐƯỢC ĐẶT)`
-                  : "❌ GHẾ ĐÃ BÁN (SEAT_TAKEN)"}
+                  ? `TỪ CHỐI TOÀN BỘ CỤM ${jobResources(job).length} GHẾ (ALL-OR-NOTHING — 0 GHẾ ĐƯỢC ĐẶT)`
+                  : "GHẾ ĐÃ BÁN (SEAT_TAKEN)"}
               </div>
               <div style={{ fontSize: 11 }}>
                 {job.taken_seats && job.taken_seats.length > 0 ? (
@@ -1489,10 +1510,10 @@ export default function App() {
             <div style={{ border: "1.5px dashed var(--sold)", borderRadius: 8, padding: "6px 10px", background: "rgba(239,68,68,0.12)", flexShrink: 0 }}>
               <div style={{ fontWeight: 800, color: "var(--sold)" }}>
                 {job.status === "PARTITION_BLOCKED"
-                  ? "✂️ KHÓA AN TOÀN NHÁNH THIỂU SỐ (PARTITION_BLOCKED)"
+                  ? "KHÓA AN TOÀN NHÁNH THIỂU SỐ (PARTITION_BLOCKED)"
                   : job.status === "SYNCING"
-                  ? "🔄 ĐANG ĐỒNG BỘ DYNAMIC RE-JOIN (SYNCING)"
-                  : "💥 ĐẶT VÉ THẤT BẠI (FAILED)"}
+                  ? "ĐANG ĐỒNG BỘ DYNAMIC RE-JOIN (SYNCING)"
+                  : "ĐẶT VÉ THẤT BẠI (FAILED)"}
               </div>
               <div className="mono" style={{ fontSize: 10.5 }}>
                 Mã lỗi: <b>{job.error_code ?? job.status}</b> — Hãy kiểm tra kết nối / chế độ rồi thử lại an toàn.
@@ -1505,7 +1526,7 @@ export default function App() {
       <div className="footer">
         <div className="footer-top mono" style={{ fontSize: 10.5 }}>
           <div>
-            <b>Node {status?.node_id ?? "—"}</b> • Sync: {status?.is_synced ? "✓" : "✗"} • Ep {status?.epoch ?? "—"}
+            <b>Node {status?.node_id ?? "—"}</b> • Sync: {status?.is_synced ? "OK" : "NO"} • Ep {status?.epoch ?? "—"}
           </div>
           <div>
             Clock: <b>{status?.clock ?? 0}</b> • Active: [{(status?.active_members ?? []).join(",")}]
@@ -1530,7 +1551,7 @@ export default function App() {
         {status?.demo_fault_controls && (
           <div className="footer-bottom">
             <span style={{ fontWeight: 800, fontSize: 11 }}>
-              🎛️ Tự giả lập sự cố trên Node {status.node_id}:
+              Giả lập sự cố trên Node {status.node_id}:
             </span>
             <div className="row-flex">
               <button
@@ -1540,7 +1561,7 @@ export default function App() {
                 onClick={() => triggerFault("NONE", false)}
                 title="Tắt sự cố lag/mất gói/tách mạng không xóa RAM"
               >
-                🟢 Bình thường
+                Bình thường
               </button>
               <button
                 type="button"
@@ -1548,7 +1569,7 @@ export default function App() {
                 style={status.active_fault === "DEAD" ? { background: "#b91c1c", borderColor: "#f87171" } : undefined}
                 onClick={() => triggerFault("DEAD")}
               >
-                💀 DEAD
+                DEAD
               </button>
               <button
                 type="button"
@@ -1556,7 +1577,7 @@ export default function App() {
                 style={status.active_fault === "LAG_TIMEOUT" ? { background: "#b45309", borderColor: "#fbbf24" } : undefined}
                 onClick={() => triggerFault("LAG_TIMEOUT")}
               >
-                🐢 Lag / Timeout
+                Lag / Timeout
               </button>
               <button
                 type="button"
@@ -1564,7 +1585,7 @@ export default function App() {
                 style={status.active_fault === "PACKET_LOSS" ? { background: "#b45309", borderColor: "#fbbf24" } : undefined}
                 onClick={() => triggerFault("PACKET_LOSS")}
               >
-                📉 Mất gói (50%)
+                Mất gói (50%)
               </button>
               <button
                 type="button"
@@ -1572,7 +1593,7 @@ export default function App() {
                 style={status.active_fault === "PARTITION" ? { background: "#b45309", borderColor: "#fbbf24" } : undefined}
                 onClick={() => triggerFault("PARTITION")}
               >
-                ✂️ Tách mạng (3–1)
+                Tách mạng (3-1)
               </button>
               <button
                 type="button"
@@ -1589,7 +1610,7 @@ export default function App() {
                     : "Chạy giao thức Dynamic Re-join 4 bước để đồng bộ Clock & Epoch vào lại cụm"
                 }
               >
-                🔄 Tái gia nhập (Re-join)
+                Tái gia nhập (Re-join)
               </button>
             </div>
           </div>
@@ -1607,7 +1628,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div id="connect-modal-title" style={{ fontWeight: 800, fontSize: 15 }}>
-              🔗 Kết nối máy này vào cụm 5 Laptop LAN
+              Kết nối máy này vào cụm 5 Laptop LAN
             </div>
             <div style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.45 }}>
               Nhập <b>IP Laptop 5 (Monitor)</b> để kiểm tra slot trống, đặt tên định danh máy và chọn <b>Node 1–4</b> chưa có người dùng.
@@ -1634,12 +1655,12 @@ export default function App() {
                   onClick={() => probeMonitorSlots(draftMonitorIp, !status?.cluster_connected, status?.registered_url)}
                   title="Kiểm tra các Node 1–4 nào đã có người chọn trên Monitor"
                 >
-                  {probeBusy ? "⏳..." : "🔍 Kiểm tra"}
+                  {probeBusy ? "Đang dò..." : "Kiểm tra"}
                 </button>
               </div>
               {probeError && (
                 <div className="pill pill-sold" style={{ marginTop: 6, borderRadius: 6, padding: "4px 8px", whiteSpace: "normal" }}>
-                  ⚠️ {probeError}
+                  Lỗi: {probeError}
                 </div>
               )}
             </div>
@@ -1672,7 +1693,7 @@ export default function App() {
                       <div style={{ fontWeight: 800, fontSize: 12, display: "flex", width: "100%", justifyContent: "space-between" }}>
                         <span>Node {id}</span>
                         <span style={{ fontSize: 9.5 }}>
-                          {!probeInfo ? "❔ Chưa kiểm tra" : isSelf ? "✓ Máy này" : takenByOther ? "🔒 Đã dùng" : "🟢 Trống"}
+                          {!probeInfo ? "Chưa kiểm tra" : isSelf ? "Máy này" : takenByOther ? "Đã dùng" : "Trống"}
                         </span>
                       </div>
                       <div className="mono" style={{ fontSize: 9.5, opacity: 0.85 }}>
@@ -1703,7 +1724,7 @@ export default function App() {
             </div>
             {connectError && (
               <div className="pill pill-sold" style={{ borderRadius: 6, padding: "6px 8px", fontSize: 11, whiteSpace: "normal", lineHeight: 1.4 }}>
-                ⚠️ {connectError}
+                Lỗi: {connectError}
               </div>
             )}
             <div className="row-flex" style={{ justifyContent: "flex-end", marginTop: 4 }}>
@@ -1711,7 +1732,7 @@ export default function App() {
                 Đóng
               </button>
               <button type="button" className="btn primary" disabled={connectBusy} onClick={() => submitClusterConnect(false)}>
-                {connectBusy ? "⏳ Đang kết nối..." : `🔗 Kết nối làm Node ${draftNodeId}`}
+                {connectBusy ? "Đang kết nối..." : `Kết nối làm Node ${draftNodeId}`}
               </button>
             </div>
           </div>
@@ -1728,7 +1749,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div id="cs-modal-title" style={{ fontWeight: 800, fontSize: 14 }}>
-              ⚙️ Tự cấu hình CS cục bộ (Node {status?.node_id})
+              Cấu hình CS cục bộ (Node {status?.node_id})
             </div>
             <div className="row-flex">
               <button
@@ -1736,14 +1757,14 @@ export default function App() {
                 className={`btn ${draftCsMode === "AUTO" ? "primary" : ""}`}
                 onClick={() => setDraftCsMode("AUTO")}
               >
-                ⚡ Tự động (AUTO)
+                Tự động (AUTO)
               </button>
               <button
                 type="button"
                 className={`btn ${draftCsMode === "MANUAL_HOLD" ? "success" : ""}`}
                 onClick={() => setDraftCsMode("MANUAL_HOLD")}
               >
-                ✋ Giữ tay (MANUAL_HOLD)
+                Giữ tay (MANUAL_HOLD)
               </button>
             </div>
             <div>
@@ -1778,7 +1799,7 @@ export default function App() {
             </div>
             <div className="row-flex" style={{ justifyContent: "flex-end" }}>
               <button type="button" className="btn" onClick={() => setCsModalOpen(false)}>Đóng</button>
-              <button type="button" className="btn primary" onClick={saveCsConfig}>💾 Áp dụng</button>
+              <button type="button" className="btn primary" onClick={saveCsConfig}>Áp dụng</button>
             </div>
           </div>
         </div>

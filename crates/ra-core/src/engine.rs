@@ -2176,4 +2176,65 @@ mod tests {
             RaError::InvalidMode
         );
     }
+
+    #[test]
+    fn batch_ra_full_room_40_seats_succeeds_atomically() {
+        let members: BTreeSet<NodeId> = [1, 2, 3, 4].into_iter().collect();
+        let mut nodes: std::collections::BTreeMap<NodeId, RaEngine> = (1..=4)
+            .map(|id| {
+                (
+                    id,
+                    RaEngine::new(
+                        id,
+                        "run-full40".into(),
+                        FaultMode::StrictRa,
+                        members.clone(),
+                    ),
+                )
+            })
+            .collect();
+
+        let all_40: Vec<ResourceId> = (1..=40).map(|sid| ResourceId::new(101, sid)).collect();
+        let req_id = Uuid::new_v4();
+        let (ts, req_actions) = nodes
+            .get_mut(&1)
+            .unwrap()
+            .begin_batch(&all_40, req_id)
+            .unwrap();
+        assert_eq!(req_actions.len(), 40 * 4); // 40 RequestCreated + 120 SendRequest
+
+        for act in req_actions {
+            if let Action::SendRequest(req) = act {
+                assert_eq!(req.request_ts, ts);
+                let reply_acts = nodes
+                    .get_mut(&req.receiver_id)
+                    .unwrap()
+                    .on_request(&req)
+                    .unwrap();
+                for ra in reply_acts {
+                    if let Action::SendReply { reply, .. } = ra {
+                        nodes
+                            .get_mut(&reply.receiver_id)
+                            .unwrap()
+                            .on_reply(&reply)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+
+        let (token, enter_acts) = nodes
+            .get_mut(&1)
+            .unwrap()
+            .try_enter_batch(&all_40, req_id)
+            .unwrap();
+        assert!(token > 0);
+        assert_eq!(enter_acts.len(), 40);
+
+        let fin_acts = nodes.get_mut(&1).unwrap().finish_batch(&all_40, req_id);
+        assert_eq!(fin_acts.len(), 40);
+        for res in &all_40 {
+            assert_eq!(nodes[&1].resources[res].current_state(), State::Released);
+        }
+    }
 }

@@ -15,12 +15,15 @@ use uuid::Uuid;
 
 fn format_resources_short(resources: &[ResourceId]) -> String {
     if resources.is_empty() {
-        return "—".into();
+        return "-".into();
     }
     if resources.len() == 1 {
         return format!("{}:{}", resources[0].showtime_id, resources[0].seat_id);
     }
     let showtime_id = resources[0].showtime_id;
+    if resources.len() > 6 {
+        return format!("{}:[{} ghế]", showtime_id, resources.len());
+    }
     let ids: Vec<String> = resources.iter().map(|r| r.seat_id.to_string()).collect();
     format!("{}:[{}]", showtime_id, ids.join(","))
 }
@@ -103,7 +106,7 @@ pub async fn run_booking_job(
             current_clk,
             "RA_OFF",
             format!(
-                "⚡ Tắt RA (0 REQ / 0 REP) → gọi thẳng Storage /internal/storage/sandbox-book ({res_label})"
+                "[RA_OFF] Tắt RA (0 REQ / 0 REP) -> gọi thẳng Storage /internal/storage/sandbox-book ({res_label})"
             ),
         );
         let hold_ms = state.demo_cfg.read().await.cs_hold_ms.max(250);
@@ -197,7 +200,7 @@ pub async fn run_booking_job(
                 current_clk,
                 "SUCCESS",
                 format!(
-                    "⚡ RA_OFF ghi trực tiếp {} vé vào sandbox_attempts ({res_label}) — KHÔNG khóa CS!",
+                    "[RA_OFF] Ghi trực tiếp {} vé vào sandbox_attempts ({res_label}) — KHÔNG khóa CS!",
                     tickets.len()
                 ),
             );
@@ -409,11 +412,11 @@ pub async fn run_booking_job(
             }
             let block_msg = if mode_now == FaultMode::StrictRa {
                 format!(
-                    "🔒 STRICT_RA: Quá 5s chưa đủ REPLY cho {res_label} — RA 1981 KHÔNG có Heartbeat FD/Epoch nên giữ WANTED & treo vĩnh viễn nếu peer sập trong CS!"
+                    "[STRICT_RA] Quá 5s chưa đủ REPLY cho {res_label} — RA 1981 KHÔNG có Heartbeat FD/Epoch nên giữ WANTED & treo vĩnh viễn nếu peer sập trong CS!"
                 )
             } else {
                 format!(
-                    "⏳ FD_LEASE: Quá 5s chưa đủ REPLY cho {res_label} — giữ WANTED; nếu peer sập, Heartbeat FD sẽ chờ hết Lease TTL & đổi Epoch ≥3/4 để tự gỡ treo!"
+                    "[FD_LEASE] Quá 5s chưa đủ REPLY cho {res_label} — giữ WANTED; nếu peer sập, Heartbeat FD sẽ chờ hết Lease TTL & đổi Epoch >= 3/4 để tự gỡ treo!"
                 )
             };
             state.push_local_log(clk, "BLOCKED", block_msg);
@@ -599,7 +602,7 @@ pub async fn run_booking_job(
     let storage_timeout = if fault_mode == FaultMode::FdLease {
         remaining_lease
     } else {
-        Duration::from_secs(5)
+        Duration::from_secs(8)
     };
 
     let seat_ids: Vec<i64> = resources.iter().map(|r| r.seat_id).collect();

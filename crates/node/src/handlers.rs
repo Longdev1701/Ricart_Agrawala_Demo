@@ -148,7 +148,7 @@ pub async fn create_booking(
     if req.customer_name.trim().is_empty()
         || req.showtime_id <= 0
         || seat_ids.is_empty()
-        || seat_ids.len() > 20
+        || seat_ids.len() > 100
     {
         return (
             StatusCode::BAD_REQUEST,
@@ -858,12 +858,12 @@ pub async fn internal_ra_reply(
                             .join(",");
                         if j.pending_peers.is_empty() {
                             format!(
-                                "Tiến độ: {}/{} REPLY (✓[{}]) → ĐỦ PHIẾU VÀO CS!",
+                                "Tiến độ: {}/{} REPLY (OK:[{}]) -> ĐỦ PHIẾU VÀO CS!",
                                 j.replies_received, j.replies_expected, got_str
                             )
                         } else {
                             format!(
-                                "Tiến độ: {}/{} REPLY (✓[{}] • ⏳[{}])",
+                                "Tiến độ: {}/{} REPLY (OK:[{}] | Chờ:[{}])",
                                 j.replies_received, j.replies_expected, got_str, wait_str
                             )
                         }
@@ -1680,7 +1680,7 @@ pub async fn internal_test_sandbox_book(
                         clk,
                         "RA_OFF_OK",
                         format!(
-                            "⚡ Sandbox RA_OFF ghi thẳng ({}:{}) — KHÔNG khóa CS!",
+                            "[RA_OFF] Sandbox ghi thẳng ({}:{}) — KHÔNG khóa CS!",
                             resource.showtime_id, resource.seat_id
                         ),
                     );
@@ -1865,7 +1865,7 @@ pub async fn internal_test_sandbox_book(
                 clk,
                 "RA_ON_OK",
                 format!(
-                    "🛡️ Sandbox RA_ON đặt thành công ({}:{}) trong CS ✓",
+                    "[RA_ON] Sandbox đặt thành công ({}:{}) trong CS",
                     resource.showtime_id, resource.seat_id
                 ),
             );
@@ -1886,7 +1886,7 @@ pub async fn internal_test_sandbox_book(
                 clk,
                 "SEAT_TAKEN",
                 format!(
-                    "🛡️ Sandbox RA_ON từ chối ({}:{}) — ghế đã có chủ",
+                    "[RA_ON] Sandbox từ chối ({}:{}) — ghế đã có chủ",
                     resource.showtime_id, resource.seat_id
                 ),
             );

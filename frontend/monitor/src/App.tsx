@@ -141,7 +141,7 @@ function formatEventSummary(e: TelemetryEvent): { actor: string; detail: string 
     case "REQUEST_RECEIVED":
       return { actor: `N${e.peer_id ?? "?"}→N${e.node_id}`, detail: `${res}Nhận REQUEST(ts=${d.request_ts ?? e.clock})` };
     case "REPLY_DEFERRED":
-      return { actor: `N${e.node_id}⏸N${e.peer_id ?? "?"}`, detail: `${res}Hoãn (DEFER) REPLY cho N${e.peer_id ?? "?"}` };
+      return { actor: `N${e.node_id} DEFER N${e.peer_id ?? "?"}`, detail: `${res}Hoãn (DEFER) REPLY cho N${e.peer_id ?? "?"}` };
     case "REPLY_SENT":
       return { actor: `N${e.node_id}→N${e.peer_id ?? "?"}`, detail: `${res}Trả REPLY cho N${e.peer_id ?? "?"}` };
     case "REPLY_RECEIVED":
@@ -153,13 +153,13 @@ function formatEventSummary(e: TelemetryEvent): { actor: string; detail: string 
     case "LEASE_EXPIRED":
       return { actor: `N${e.node_id}`, detail: `${res}Hết CS Lease TTL → thu hồi quyền CS & xả ${d.deferred_count ?? 0} deferred` };
     case "BOOKING_SUCCESS":
-      return { actor: `N${e.node_id}→PG`, detail: `${res}COMMIT vé thành công vào PG 127.0.0.1 ✓` };
+      return { actor: `N${e.node_id}→PG`, detail: `${res}COMMIT vé thành công vào PG 127.0.0.1` };
     case "BOOKING_REJECTED":
       return { actor: `N${e.node_id}→PG`, detail: `${res}Từ chối (${String(d.reason ?? d.outcome ?? "SEAT_TAKEN")})` };
     case "BOOKING_ERROR":
       return { actor: `N${e.node_id}→PG`, detail: `${res}Lỗi Storage/DB (${String(d.error_code ?? d.error ?? "DB_ERR")})` };
     case "FENCING_REJECTED":
-      return { actor: `PG⛔N${e.node_id}`, detail: `${res}Chặn Zombie Write bằng Fencing Token #${d.fencing_token ?? "?"}` };
+      return { actor: `PG BLOCK N${e.node_id}`, detail: `${res}Chặn Zombie Write bằng Fencing Token #${d.fencing_token ?? "?"}` };
     case "WAIT_TIMEOUT":
       return { actor: `N${e.node_id}`, detail: `${res}Chờ REPLY quá ${d.waited_ms ?? 5000}ms → BLOCKED (vẫn giữ WANTED)` };
     case "TELEMETRY_DROPPED":
@@ -184,7 +184,7 @@ function formatEventSummary(e: TelemetryEvent): { actor: string; detail: string 
         detail: `Khởi động${d.node_label ? ` '${d.node_label}'` : ""} tại ${d.bind_addr ?? ""} (mode=${d.fault_mode ?? "?"})`
       };
     case "HEARTBEAT":
-      return { actor: `N${e.node_id}💓ALL`, detail: `Heartbeat FD (1s) • active=[${Array.isArray(d.active_members) ? d.active_members.join(",") : ""}]` };
+      return { actor: `N${e.node_id} HB ALL`, detail: `Heartbeat FD (1s) • active=[${Array.isArray(d.active_members) ? d.active_members.join(",") : ""}]` };
     default:
       return { actor: `N${e.node_id}`, detail: `${res}${Object.keys(d).length ? JSON.stringify(d) : e.kind}` };
   }
@@ -675,7 +675,7 @@ export default function App() {
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok) {
-        setSandboxMsg(`❌ Lỗi bắn thử: ${d.error || `HTTP ${r.status}`}`);
+        setSandboxMsg(`Lỗi bắn thử: ${d.error || `HTTP ${r.status}`}`);
         return;
       }
       const total = Math.max(1, Object.keys(d.outcomes || {}).length);
@@ -684,23 +684,23 @@ export default function App() {
         const detail = Object.entries(d.outcomes || {})
           .map(([k, v]) => `${k}:${String(v)}`)
           .join(", ");
-        setSandboxMsg(`⚠️ 0/${total} thành công (${detail || "không có máy online"})`);
+        setSandboxMsg(`0/${total} thành công (${detail || "không có máy online"})`);
       } else if (sc > 1) {
         setSandboxMsg(
           sandboxMode === "RA_OFF"
-            ? `⚡ RA_OFF (TC17): ${sc}/${total} TRÙNG GHẾ ${firstAvailableSeat.label} (Double Booking!)`
-            : `🚨 VI PHẠM MUTEX (${faultMode}): ${sc}/${total} cùng ghi ghế ${firstAvailableSeat.label}!`
+            ? `[RA_OFF TC17] ${sc}/${total} TRÙNG GHẾ ${firstAvailableSeat.label} (Double Booking!)`
+            : `[VI PHẠM MUTEX] (${faultMode}): ${sc}/${total} cùng ghi ghế ${firstAvailableSeat.label}!`
         );
       } else {
         setSandboxMsg(
           sandboxMode === "RA_OFF"
-            ? `⚡ RA_OFF: ${sc}/${total} thành công (chỉ 1 máy chạm tới — cần ≥2 máy online)`
-            : `🛡️ ${faultMode} (TC18): ${sc}/${total} AN TOÀN trên ghế ${firstAvailableSeat.label} — 0 trùng ✓`
+            ? `[RA_OFF] ${sc}/${total} thành công (chỉ 1 máy chạm tới — cần ≥2 máy online)`
+            : `[${faultMode} TC18] ${sc}/${total} AN TOÀN trên ghế ${firstAvailableSeat.label} — 0 trùng`
         );
       }
       scheduleRefresh();
     } catch (e) {
-      setSandboxMsg(`❌ Lỗi mạng: ${String(e)}`);
+      setSandboxMsg(`Lỗi mạng: ${String(e)}`);
     } finally {
       setSandboxBusy(false);
     }
@@ -778,7 +778,7 @@ export default function App() {
     <div className="shell">
       <div className="topbar">
         <div className="brand">
-          <span className="brand-logo">🎬</span>
+          <span className="brand-logo">DC</span>
           <span>DISTRIBUTED CINEMA • MONITOR</span>
           <span className="pill pill-epoch mono">Run: {snapshot?.run_id ?? "..."}</span>
           <span className={`pill mono ${wsConnected ? "pill-held" : "pill-sold"}`}>{wsConnected ? "WS LIVE" : "RECONNECT"}</span>
@@ -800,7 +800,7 @@ export default function App() {
               }}
               title="Nhập địa chỉ IP này trên Laptop 1–4 để kết nối vào cụm LAN (bấm để copy)"
             >
-              {copiedIp ? "✓ Đã copy IP" : `📡 ${monitorInfo.lan_urls[0].replace(/^https?:\/\//, "")}`}
+              {copiedIp ? "Đã copy IP" : `LAN: ${monitorInfo.lan_urls[0].replace(/^https?:\/\//, "")}`}
             </button>
           )}
         </div>
@@ -814,7 +814,7 @@ export default function App() {
               onClick={() => resetCluster("RA_OFF")}
               title="Tắt hoàn toàn Ricart–Agrawala (TC17 — không Heartbeat, không khóa CS → gây Double Booking)"
             >
-              ⚡ Tắt RA
+              Tắt RA
             </button>
             <button
               type="button"
@@ -824,7 +824,7 @@ export default function App() {
               onClick={() => resetCluster("STRICT_RA")}
               title="Ricart–Agrawala 1981 nguyên bản (không chạy Heartbeat)"
             >
-              📘 RA Thường
+              RA Thường
             </button>
             <button
               type="button"
@@ -834,31 +834,31 @@ export default function App() {
               onClick={() => resetCluster("FD_LEASE")}
               title="RA + Heartbeat Failure Detector + Majority Epoch + CS Lease + Fencing Token"
             >
-              🛡️ FD/Lease
+              FD/Lease
             </button>
           </div>
           <button type="button" className="btn" onClick={() => setCsModalOpen(true)}>
-            ⚙️ CS: {csMode === "MANUAL_HOLD" ? "Giữ tay" : `${csHoldSec}s`} | L:{leaseSec}s
+            CS: {csMode === "MANUAL_HOLD" ? "Giữ tay" : `${csHoldSec}s`} | L:{leaseSec}s
           </button>
           <button type="button" className="btn" onClick={() => setLight((v) => !v)}>
-            {light ? "🌙 Tối" : "☀️ Sáng"}
+            {light ? "Tối" : "Sáng"}
           </button>
           <a className="btn" href={`/api/export/csv?run_id=${encodeURIComponent(snapshot?.run_id ?? "")}`} target="_blank" rel="noopener noreferrer">
-            ⬇ CSV
+            CSV
           </a>
           <a className="btn" href={`/api/export/jsonl?run_id=${encodeURIComponent(snapshot?.run_id ?? "")}`} target="_blank" rel="noopener noreferrer">
-            ⬇ JSONL
+            JSONL
           </a>
           <button type="button" className="btn primary" disabled={resetBusy} onClick={() => resetCluster()}>
-            {resetBusy ? "⏳ Reset..." : "🔄 Reset cụm"}
+            {resetBusy ? "Đang reset..." : "Reset cụm"}
           </button>
         </div>
       </div>
 
       {apiBanner && (
         <div className="pill pill-sold" style={{ borderRadius: 0, padding: "4px 12px", justifyContent: "space-between", width: "100%" }}>
-          <span>⚠️ {apiBanner}</span>
-          <button type="button" className="btn" style={{ padding: "1px 6px", fontSize: 10 }} onClick={() => setApiBanner(null)}>✕</button>
+          <span>Cảnh báo: {apiBanner}</span>
+          <button type="button" className="btn" style={{ padding: "1px 6px", fontSize: 10 }} onClick={() => setApiBanner(null)}>x</button>
         </div>
       )}
 
@@ -883,7 +883,7 @@ export default function App() {
           </div>
           <div className="stat">
             <div><div className="stat-lbl">PostgreSQL 127.0.0.1</div><div style={{ fontSize: 9.5, color: "var(--muted)" }}>5432 đóng LAN</div></div>
-            <div className="stat-val mono" style={{ color: conn?.db_ready ? "var(--held)" : "var(--sold)", fontSize: 13.5 }}>{conn?.db_ready ? "READY ✓" : "DOWN"}</div>
+            <div className="stat-val mono" style={{ color: conn?.db_ready ? "var(--held)" : "var(--sold)", fontSize: 13.5 }}>{conn?.db_ready ? "READY" : "DOWN"}</div>
           </div>
           <div className="stat">
             <div><div className="stat-lbl">SOLD / REJ / ERR</div><div style={{ fontSize: 9.5, color: "var(--muted)" }}>Storage Gateway</div></div>
@@ -895,7 +895,7 @@ export default function App() {
           </div>
           <div className="stat" title={snapshot?.mutex_detail ?? ""}>
             <div style={{ minWidth: 0 }}>
-              <div className="stat-lbl">DAG Mutex {anySeqGap ? "⚠ GAP" : ""}</div>
+              <div className="stat-lbl">DAG Mutex {anySeqGap ? "(GAP)" : ""}</div>
               <div style={{ fontSize: 9.2, color: "var(--muted)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 130 }}>
                 {snapshot?.mutex_detail ?? faultMode}
               </div>
@@ -911,7 +911,7 @@ export default function App() {
           <div className="col">
             <div className="card" style={{ flexShrink: 0 }}>
               <div className="card-hd">
-                <div className="card-title">🎟️ Live Seat Map (PG + RA Overlay)</div>
+                <div className="card-title">Live Seat Map (PG + RA Overlay)</div>
                 <select className="select" value={showtimeId ?? ""} onChange={(e) => setShowtimeId(Number(e.target.value))}>
                   {showtimes.map((s) => (
                     <option key={s.id} value={s.id}>Suất #{s.id} • {s.movie_title}</option>
@@ -938,9 +938,9 @@ export default function App() {
                           : "avail";
                       const sub =
                         s.db_status === "DOUBLE_BOOKED"
-                          ? "⚠ TRÙNG!"
+                          ? "TRÙNG!"
                           : s.db_status === "SOLD"
-                          ? `N${s.ticket?.booked_by_node ?? "?"}✓`
+                          ? `N${s.ticket?.booked_by_node ?? "?"}`
                           : s.ra_overlay.held_by
                           ? `H:N${s.ra_overlay.held_by.node_id}`
                           : s.ra_overlay.wanted_by.length > 0
@@ -966,14 +966,14 @@ export default function App() {
               <div className="cs-banner mono">
                 <span>
                   {heldNodes.length > 0
-                    ? `🔓 HELD: ${heldNodes.map((n) => `N${n.node_id}`).join(", ")}${wantedNodes.length ? ` → WAIT: ${wantedNodes.map((n) => `N${n.node_id}(${n.request_ts ?? n.clock},${n.node_id})`).join(", ")}` : ""}`
+                    ? `HELD: ${heldNodes.map((n) => `N${n.node_id}`).join(", ")}${wantedNodes.length ? ` → WAIT: ${wantedNodes.map((n) => `N${n.node_id}(${n.request_ts ?? n.clock},${n.node_id})`).join(", ")}` : ""}`
                     : wantedNodes.length > 0
-                    ? `⏳ WANTED: ${wantedNodes.map((n) => `N${n.node_id}(${n.request_ts ?? n.clock},${n.node_id})`).join(", ")}`
+                    ? `WANTED: ${wantedNodes.map((n) => `N${n.node_id}(${n.request_ts ?? n.clock},${n.node_id})`).join(", ")}`
                     : "Sẵn sàng quan sát tranh chấp P2P realtime từ 4 Booking Node!"}
                 </span>
                 {heldNodes.length > 0 && (
                   <button type="button" className="btn success" style={{ padding: "1.5px 7px", fontSize: 10 }} disabled={csBusy} onClick={() => applyCsConfig(true)}>
-                    ✅ Commit &amp; Thoát CS
+                    Commit &amp; Thoát CS
                   </button>
                 )}
               </div>
@@ -981,7 +981,7 @@ export default function App() {
 
             <div className="card" style={{ flex: 1 }}>
               <div className="card-hd">
-                <div className="card-title">📜 Live Event Log ({events.length})</div>
+                <div className="card-title">Live Event Log ({events.length})</div>
                 <div className="row">
                   {["ALL", "RA", "FD", "DB"].map((c) => (
                     <button type="button" key={c} className={`btn ${logCatFilter === c ? "active" : ""}`} style={{ padding: "1.5px 5px", fontSize: 9.2 }} onClick={() => setLogCatFilter(c)}>{c}</button>
@@ -993,7 +993,7 @@ export default function App() {
                     disabled={faultMode !== "FD_LEASE"}
                     onClick={() => setShowHeartbeats((v) => !v)}
                   >
-                    {faultMode !== "FD_LEASE" ? "HB:OFF" : showHeartbeats ? "💓 ON" : "💓 HB"}
+                    {faultMode !== "FD_LEASE" ? "HB:OFF" : showHeartbeats ? "HB:ON" : "HB"}
                   </button>
                   <button
                     type="button"
@@ -1002,7 +1002,7 @@ export default function App() {
                     onClick={() => setLogPaused((v) => !v)}
                     title="Tạm dừng / tiếp tục stream log"
                   >
-                    {logPaused ? "▶" : "⏸"}
+                    {logPaused ? "Tiếp tục" : "Tạm dừng"}
                   </button>
                   <select className="select" style={{ padding: "1px 4px", fontSize: 9.2 }} value={logNodeFilter} onChange={(e) => setLogNodeFilter(e.target.value)}>
                     <option value="ALL">4 Máy</option>
@@ -1044,7 +1044,7 @@ export default function App() {
           <div className="col">
             <div className="card" style={{ flex: 1.05 }}>
               <div className="card-hd">
-                <div className="card-title">🕸️ Kiến trúc 2 Tầng Realtime (:8080 &amp; :8090)</div>
+                <div className="card-title">Kiến trúc 2 Tầng Realtime (:8080 &amp; :8090)</div>
                 <div className="row">
                   <span className="pill pill-req">REQ</span>
                   <span className="pill pill-rep">REP</span>
@@ -1176,16 +1176,16 @@ export default function App() {
                   <text x="394" y="122" fill={light ? "#475569" : "#94a3b8"} fontSize="8" textAnchor="middle">Stateless • Không khóa CS</text>
                   <line x1="394" y1="136" x2="394" y2="156" stroke="#16a34a" strokeWidth="1.8" markerEnd="url(#arr-db)" />
                   <rect x="330" y="158" width="128" height="48" rx="6" fill={light ? "#dcfce7" : "#064e3b"} stroke="#10b981" />
-                  <text x="394" y="175" fill={light ? "#14532d" : "#ecfdf5"} fontSize="10" fontWeight="800" textAnchor="middle">🐘 PostgreSQL</text>
+                  <text x="394" y="175" fill={light ? "#14532d" : "#ecfdf5"} fontSize="10" fontWeight="800" textAnchor="middle">PostgreSQL</text>
                   <text x="394" y="188" fill={light ? "#166534" : "#a7f3d0"} fontSize="8" textAnchor="middle">127.0.0.1 • pool=15</text>
-                  <text x="394" y="200" fill={light ? "#92400e" : "#fcd34d"} fontSize="7.6" fontWeight="700" textAnchor="middle">🔒 5432 đóng ra LAN</text>
+                  <text x="394" y="200" fill={light ? "#92400e" : "#fcd34d"} fontSize="7.6" fontWeight="700" textAnchor="middle">5432 đóng ra LAN</text>
                 </svg>
               </div>
             </div>
 
             <div className="card" style={{ flex: 0.95 }}>
               <div className="card-hd">
-                <div className="card-title">📊 Trạng thái 4 Peer Node (Bấm hàng để mở máy)</div>
+                <div className="card-title">Trạng thái 4 Peer Node (Bấm hàng để mở máy)</div>
                 <span className="mono" style={{ fontSize: 9.5, color: "var(--muted)" }}>Epoch / Clock / RA / HB</span>
               </div>
               <div className="table-wrap">
@@ -1259,7 +1259,7 @@ export default function App() {
           <div className="col">
             <div className="card" style={{ flex: 1 }}>
               <div className="card-hd">
-                <div className="card-title">📡 Kết nối Cụm 5 Laptop</div>
+                <div className="card-title">Kết nối Cụm 5 Laptop</div>
                 <div className="row">
                   <button type="button" className="btn" style={{ padding: "2px 6px", fontSize: 9.5 }} onClick={toggleIngest}>
                     Log: {snapshot?.ingest_enabled ? "ON" : "OFF"}
@@ -1308,7 +1308,7 @@ export default function App() {
                                 : !n.monitor_reachable
                                 ? "FW/OFF"
                                 : runMismatch
-                                ? "⚠ LỆCH RUN"
+                                ? "LỆCH RUN"
                                 : n.active_fault === "NONE"
                                 ? "ALIVE"
                                 : n.active_fault}
@@ -1337,7 +1337,7 @@ export default function App() {
                       {[1, 2, 3, 4].map((j) => {
                         if (i === j) return <td key={j}>—</td>;
                         const ok = Boolean(conn?.mesh_matrix?.[String(i)]?.[String(j)]);
-                        return <td key={j}><span className={ok ? "cell-ok" : "cell-fail"}>{ok ? "✓" : "✗"}</span></td>;
+                        return <td key={j}><span className={ok ? "cell-ok" : "cell-fail"}>{ok ? "OK" : "--"}</span></td>;
                       })}
                     </tr>
                   ))}
@@ -1346,7 +1346,7 @@ export default function App() {
 
               <div className="sandbox">
                 <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, marginBottom: 4 }}>
-                  <span>🔥 Kiểm chứng 4 máy tranh 1 ghế ({faultMode})</span>
+                  <span>Kiểm chứng 4 máy tranh 1 ghế ({faultMode})</span>
                   <span className="mono" style={{ fontSize: 9.5, color: faultMode === "RA_OFF" ? "var(--sold)" : "var(--held)" }}>
                     {faultMode === "FD_LEASE" ? "HB: ON" : "HB: OFF"}
                   </span>
@@ -1360,12 +1360,12 @@ export default function App() {
                   onClick={runUnifiedFourContention}
                 >
                   {sandboxBusy
-                    ? "⏳ Đang bắn thử..."
+                    ? "Đang bắn thử..."
                     : !firstAvailableSeat
-                    ? "⛔ Không còn ghế trống — bấm Reset cụm"
+                    ? "Không còn ghế trống — bấm Reset cụm"
                     : faultMode === "RA_OFF"
-                    ? `⚡ Bắn thử ghế ${firstAvailableSeat.label} (RA_OFF → Double Booking!)`
-                    : `🛡️ Bắn thử ghế ${firstAvailableSeat.label} (${faultMode} → 1 máy thắng ✓)`}
+                    ? `Bắn thử ghế ${firstAvailableSeat.label} (RA_OFF → Double Booking!)`
+                    : `Bắn thử ghế ${firstAvailableSeat.label} (${faultMode} -> 1 máy thắng)`}
                 </button>
               </div>
             </div>
@@ -1383,7 +1383,7 @@ export default function App() {
             onClick={(e) => e.stopPropagation()}
           >
             <div id="monitor-cs-title" style={{ fontWeight: 800, fontSize: 14 }}>
-              ⚙️ Tự cấu hình CS &amp; Lease TTL
+              Cấu hình CS &amp; Lease TTL
             </div>
             <div>
               <label htmlFor="cs-target-select" style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700, display: "block", marginBottom: 3 }}>
@@ -1403,8 +1403,8 @@ export default function App() {
               </select>
             </div>
             <div className="row">
-              <button type="button" className={`btn ${csMode === "AUTO" ? "primary" : ""}`} onClick={() => setCsMode("AUTO")}>⚡ Tự động (AUTO)</button>
-              <button type="button" className={`btn ${csMode === "MANUAL_HOLD" ? "success" : ""}`} onClick={() => setCsMode("MANUAL_HOLD")}>✋ Giữ tay (MANUAL_HOLD)</button>
+              <button type="button" className={`btn ${csMode === "AUTO" ? "primary" : ""}`} onClick={() => setCsMode("AUTO")}>Tự động (AUTO)</button>
+              <button type="button" className={`btn ${csMode === "MANUAL_HOLD" ? "success" : ""}`} onClick={() => setCsMode("MANUAL_HOLD")}>Giữ tay (MANUAL_HOLD)</button>
             </div>
             <div>
               <label htmlFor="monitor-cs-hold" style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700, display: "block" }}>
@@ -1421,7 +1421,7 @@ export default function App() {
             <div className="row" style={{ justifyContent: "flex-end" }}>
               <button type="button" className="btn" onClick={() => setCsModalOpen(false)}>Đóng</button>
               <button type="button" className="btn primary" disabled={csBusy} onClick={() => applyCsConfig(false)}>
-                {csBusy ? "⏳ Đang lưu..." : "💾 Áp dụng ngay (Không reset)"}
+                {csBusy ? "Đang lưu..." : "Áp dụng ngay (Không reset)"}
               </button>
             </div>
           </div>

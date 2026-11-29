@@ -110,7 +110,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(config: NodeConfig) -> Arc<Self> {
         let http = Client::builder()
-            .pool_max_idle_per_host(16)
+            .pool_max_idle_per_host(32)
             .build()
             .expect("reqwest client");
         let storage = StorageClient::new(
@@ -667,32 +667,33 @@ fn print_terminal_log(
     kind: &str,
     message: &str,
 ) {
-    let (color, icon) = match kind {
-        "SEND_REQ" | "RETRY_REQ" => ("\x1b[36m", "📤"),
-        "RECV_REPLY" => ("\x1b[35m", "✅"),
-        "SEND_REPLY" | "RETRY_REP" => ("\x1b[95m", "📨"),
-        "DEFER" => ("\x1b[33m", "⏸️"),
-        "ENTER_CS" => ("\x1b[92m", "🔓"),
-        "EXIT_CS" => ("\x1b[32m", "🚪"),
-        "SUCCESS" | "RA_ON_OK" => ("\x1b[92m", "🎟️"),
-        "SEAT_TAKEN" | "FENCING_REJ" | "LEASE_EXP" => ("\x1b[91m", "❌"),
-        "FAULT_DEAD" | "FAULT_INJ" => ("\x1b[91m", "💀"),
-        "BLOCKED" => ("\x1b[91m", "🔒"),
-        "FD_SUSPECT" | "EPOCH_CHG" | "JOIN_ACK" | "REJOIN_REQ" => ("\x1b[93m", "🛡️"),
-        "SYNCED" | "RECOVERED" | "CONNECTED" | "RESET_OK" => ("\x1b[92m", "🟢"),
-        "MANUAL_CS" => ("\x1b[93m", "✋"),
-        "RA_OFF" | "RA_OFF_OK" => ("\x1b[93m", "⚡"),
-        _ => ("\x1b[94m", "ℹ️"),
+    let color = match kind {
+        "SEND_REQ" | "RETRY_REQ" => "\x1b[36m",
+        "RECV_REPLY" => "\x1b[35m",
+        "SEND_REPLY" | "RETRY_REP" => "\x1b[95m",
+        "DEFER" => "\x1b[33m",
+        "ENTER_CS" => "\x1b[92m",
+        "EXIT_CS" => "\x1b[32m",
+        "SUCCESS" | "RA_ON_OK" => "\x1b[92m",
+        "SEAT_TAKEN" | "FENCING_REJ" | "LEASE_EXP" => "\x1b[91m",
+        "FAULT_DEAD" | "FAULT_INJ" => "\x1b[91m",
+        "BLOCKED" => "\x1b[91m",
+        "FD_SUSPECT" | "EPOCH_CHG" | "JOIN_ACK" | "REJOIN_REQ" | "JOIN_SENT" | "JOIN_ERR" => {
+            "\x1b[93m"
+        }
+        "SYNCED" | "RECOVERED" | "CONNECTED" | "RESET_OK" => "\x1b[92m",
+        "MANUAL_CS" => "\x1b[93m",
+        "RA_OFF" | "RA_OFF_OK" => "\x1b[93m",
+        _ => "\x1b[94m",
     };
     let reset = "\x1b[0m";
     let dim = "\x1b[90m";
     println!(
-        "{dim}[+{:>6.1}s | N{} | Ep{} | C{:03}]{reset} {color}{} {:<10}{reset} │ {}",
+        "{dim}[+{:>6.1}s | N{} | Ep{} | C{:03}]{reset} {color}[{:<10}]{reset} | {}",
         mono_ms as f64 / 1000.0,
         node_id,
         epoch,
         clock,
-        icon,
         kind,
         message
     );

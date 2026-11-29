@@ -384,7 +384,7 @@ pub async fn internal_book(
     let seat_ids = req.resolved_seat_ids();
     if req.showtime_id <= 0
         || seat_ids.is_empty()
-        || seat_ids.len() > 20
+        || seat_ids.len() > 100
         || req.customer_name.trim().is_empty()
     {
         return (

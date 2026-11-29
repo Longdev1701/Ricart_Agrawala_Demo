@@ -164,11 +164,9 @@ async fn main() {
         node_id, bind_addr, fault_mode, run_id
     );
     println!("================================================================================");
-    println!(" 🎬 DISTRIBUTED CINEMA — NODE TERMINAL LOG (RICART-AGRAWALA REALTIME)");
-    println!(" Định dạng: [ +giây | Node | Epoch | Lamport Clock ] SỰ KIỆN    │ CHI TIẾT");
-    println!(
-        " Chú thích: 📤 SEND_REQ  ✅ RECV_REPLY  📨 SEND_REPLY  ⏸️ DEFER  🔓 ENTER_CS  🚪 EXIT_CS"
-    );
+    println!(" DISTRIBUTED CINEMA — NODE TERMINAL LOG (RICART-AGRAWALA REALTIME)");
+    println!(" Dinh dang: [ +giay | Node | Epoch | Lamport Clock ] [SU KIEN   ] | CHI TIET");
+    println!(" Su kien:   SEND_REQ | RECV_REPLY | SEND_REPLY | DEFER | ENTER_CS | EXIT_CS");
     println!("================================================================================");
 
     let shutdown = Arc::clone(&state.shutdown_notify);
