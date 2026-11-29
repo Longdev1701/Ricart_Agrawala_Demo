@@ -7,8 +7,10 @@ mod state;
 mod storage_api;
 mod ws;
 
-use axum::routing::{get, post};
-use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
+use serde_json::json;
 use shared::MonitorConfig;
 use sqlx::postgres::PgPoolOptions;
 use state::MonitorState;
@@ -18,6 +20,13 @@ use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
+
+async fn api_not_found() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "ENDPOINT_NOT_FOUND" })),
+    )
+}
 
 #[tokio::main]
 async fn main() {
@@ -90,7 +99,7 @@ async fn main() {
         .route("/api/cluster/info", get(connectivity::cluster_info))
         .route(
             "/api/cluster/connectivity",
-            get(connectivity::check_connectivity),
+            get(connectivity::get_connectivity_cached),
         )
         .route(
             "/api/cluster/connectivity/check",
@@ -102,7 +111,14 @@ async fn main() {
             "/api/demo/sandbox-run",
             post(demo_control::demo_sandbox_run),
         )
+        .route(
+            "/api/demo/ingest-toggle",
+            post(collector::demo_toggle_ingest),
+        )
         .route("/ws/events", get(ws::ws_events))
+        // Clean JSON 404 for unknown /api/* or /internal/* routes
+        .route("/api/*path", any(api_not_found))
+        .route("/internal/*path", any(api_not_found))
         .layer(CorsLayer::permissive())
         .with_state(Arc::clone(&state));
 

@@ -1,8 +1,9 @@
-use crate::state::MonitorState;
+use crate::state::{lock_or_recover, MonitorState};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::json;
 use shared::{
@@ -15,16 +16,18 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Barrier;
+use tracing::error;
 use uuid::Uuid;
 
 fn check_token(
     headers: &HeaderMap,
     expected: &str,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    if headers
-        .get(INTERNAL_TOKEN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        == Some(expected)
+    if !expected.trim().is_empty()
+        && headers
+            .get(INTERNAL_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            == Some(expected)
     {
         Ok(())
     } else {
@@ -155,11 +158,14 @@ pub async fn internal_movies(
     }
     match query_movies(&state.pool).await {
         Ok(m) => (StatusCode::OK, Json(json!(m))).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("db_err: {e}") })),
-        )
-            .into_response(),
+        Err(e) => {
+            error!("internal_movies db error: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "DB_UNAVAILABLE" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -178,11 +184,14 @@ pub async fn internal_showtimes(
     }
     match query_showtimes(&state.pool, q.movie_id).await {
         Ok(s) => (StatusCode::OK, Json(json!(s))).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("db_err: {e}") })),
-        )
-            .into_response(),
+        Err(e) => {
+            error!("internal_showtimes db error: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "DB_UNAVAILABLE" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -196,11 +205,14 @@ pub async fn internal_seats(
     }
     match query_seats(&state.pool, showtime_id).await {
         Ok(s) => (StatusCode::OK, Json(json!(s))).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("db_err: {e}") })),
-        )
-            .into_response(),
+        Err(e) => {
+            error!("internal_seats db error: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "DB_UNAVAILABLE" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -242,16 +254,20 @@ pub async fn internal_lookup_booking(
             (StatusCode::OK, Json(json!(Some(t)))).into_response()
         }
         Ok(None) => (StatusCode::OK, Json(json!(None::<TicketDto>))).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("db_err: {e}") })),
-        )
-            .into_response(),
+        Err(e) => {
+            error!("internal_lookup_booking db error: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "DB_UNAVAILABLE" })),
+            )
+                .into_response()
+        }
     }
 }
 
 /// Stateless booking write called ONLY by a Node that has already won Ricart–Agrawala CS (HELD).
 /// NEVER uses SELECT FOR UPDATE, SQL advisory locks, or coordination queues!
+/// Hardened for #30, #32, #33, #42, #62.
 pub async fn internal_book(
     State(state): State<Arc<MonitorState>>,
     headers: HeaderMap,
@@ -261,31 +277,196 @@ pub async fn internal_book(
         return e.into_response();
     }
 
+    // Bug #30: Validate run_id, node_id, resource bounds & server-side fault_mode fencing!
+    let expected_run_id = state.expected_run_id.read().await.clone();
+    if req.run_id != expected_run_id {
+        return (
+            StatusCode::CONFLICT,
+            Json(StorageBookResponse {
+                outcome: "ERROR".into(),
+                ticket: None,
+                error_code: Some("RUN_ID_MISMATCH".into()),
+            }),
+        )
+            .into_response();
+    }
+    if !(1..=4).contains(&req.node_id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(StorageBookResponse {
+                outcome: "ERROR".into(),
+                ticket: None,
+                error_code: Some("INVALID_NODE_ID".into()),
+            }),
+        )
+            .into_response();
+    }
+    if req.showtime_id <= 0 || req.seat_id <= 0 || req.customer_name.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(StorageBookResponse {
+                outcome: "ERROR".into(),
+                ticket: None,
+                error_code: Some("INVALID_RESOURCE".into()),
+            }),
+        )
+            .into_response();
+    }
+
+    let server_fault_mode = *state.current_fault_mode.read().await;
+    let enforce_fencing =
+        server_fault_mode == FaultMode::FdLease || req.fault_mode == FaultMode::FdLease;
+    if enforce_fencing && req.fencing_token <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(StorageBookResponse {
+                outcome: "ERROR".into(),
+                ticket: None,
+                error_code: Some("INVALID_FENCING_TOKEN".into()),
+            }),
+        )
+            .into_response();
+    }
+
     let mut tx = match state.pool.begin().await {
         Ok(t) => t,
         Err(e) => {
+            error!("internal_book begin error: {e}");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(StorageBookResponse {
                     outcome: "ERROR".into(),
                     ticket: None,
-                    error_code: Some(format!("DB_BEGIN_ERR: {e}")),
+                    error_code: Some("DB_BEGIN_ERR".into()),
                 }),
             )
                 .into_response();
         }
     };
 
-    // Spec 06: Protect against crashed HELD writer hanging a PG transaction
-    let _ = sqlx::query("SET LOCAL idle_in_transaction_session_timeout = '5s'")
+    // Spec 06 & Bug #42: Check Result of SET LOCAL instead of swallowing errors!
+    if let Err(e) = sqlx::query("SET LOCAL idle_in_transaction_session_timeout = '5s'")
         .execute(&mut *tx)
-        .await;
-    let _ = sqlx::query("SET LOCAL statement_timeout = '4s'")
+        .await
+    {
+        error!("internal_book set_local idle timeout error: {e}");
+        let _ = tx.rollback().await;
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(StorageBookResponse {
+                outcome: "ERROR".into(),
+                ticket: None,
+                error_code: Some("DB_BEGIN_ERR".into()),
+            }),
+        )
+            .into_response();
+    }
+    if let Err(e) = sqlx::query("SET LOCAL statement_timeout = '4s'")
         .execute(&mut *tx)
-        .await;
+        .await
+    {
+        error!("internal_book set_local statement timeout error: {e}");
+        let _ = tx.rollback().await;
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(StorageBookResponse {
+                outcome: "ERROR".into(),
+                ticket: None,
+                error_code: Some("DB_BEGIN_ERR".into()),
+            }),
+        )
+            .into_response();
+    }
 
-    // 1. FD_LEASE Fencing Token guard against zombie writers
-    if req.fault_mode == FaultMode::FdLease {
+    // Step 1 (Bug #32): Idempotency check by request_id MUST happen BEFORE resource_fencing!
+    match sqlx::query(
+        "SELECT b.id, b.request_id, b.showtime_id, b.seat_id, s.label, b.node_id, b.customer_name, b.price_vnd, b.created_at
+         FROM bookings b JOIN seats s ON s.id = b.seat_id WHERE b.request_id = $1",
+    )
+    .bind(req.request_id)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(Some(r)) => {
+            let _ = tx.rollback().await; // read-only idempotent lookup
+            let ticket = TicketDto {
+                ticket_id: r.get("id"),
+                request_id: r.get("request_id"),
+                showtime_id: r.get("showtime_id"),
+                seat_id: r.get("seat_id"),
+                seat_label: r.get("label"),
+                booked_by_node: r.get::<i32, _>("node_id") as NodeId,
+                customer_name: r.get("customer_name"),
+                price_vnd: r.get("price_vnd"),
+                created_at: r.get("created_at"),
+            };
+            return (
+                StatusCode::OK,
+                Json(StorageBookResponse {
+                    outcome: "SUCCESS".into(),
+                    ticket: Some(ticket),
+                    error_code: None,
+                }),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(e) => {
+            error!("internal_book idempotency read error: {e}");
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(StorageBookResponse {
+                    outcome: "ERROR".into(),
+                    ticket: None,
+                    error_code: Some("DB_READ_ERR".into()),
+                }),
+            )
+                .into_response();
+        }
+    }
+
+    // Step 2 (Bug #32): Verify (showtime_id, seat_id) belongs to the same room BEFORE touching resource_fencing!
+    let (room_id, price_vnd, seat_label): (i64, i64, String) = match sqlx::query(
+        "SELECT sh.room_id, sh.price_vnd, st.label
+         FROM showtimes sh JOIN seats st ON st.room_id = sh.room_id
+         WHERE sh.id = $1 AND st.id = $2",
+    )
+    .bind(req.showtime_id)
+    .bind(req.seat_id)
+    .fetch_optional(&mut *tx)
+    .await
+    {
+        Ok(Some(r)) => (r.get("room_id"), r.get("price_vnd"), r.get("label")),
+        Ok(None) => {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::OK,
+                Json(StorageBookResponse {
+                    outcome: "ERROR".into(),
+                    ticket: None,
+                    error_code: Some("INVALID_SHOWTIME_OR_SEAT".into()),
+                }),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            error!("internal_book meta read error: {e}");
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(StorageBookResponse {
+                    outcome: "ERROR".into(),
+                    ticket: None,
+                    error_code: Some("DB_READ_ERR".into()),
+                }),
+            )
+                .into_response();
+        }
+    };
+
+    // Step 3 (Bug #30): Server-enforced FD_LEASE Fencing Token guard against zombie writers!
+    if enforce_fencing {
         let fenced = sqlx::query(
             "INSERT INTO resource_fencing (showtime_id, seat_id, last_fencing_token, updated_by_node)
              VALUES ($1, $2, $3, $4)
@@ -318,13 +499,14 @@ pub async fn internal_book(
                     .into_response();
             }
             Err(e) => {
+                error!("internal_book fencing sql error: {e}");
                 let _ = tx.rollback().await;
                 return (
-                    StatusCode::OK,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(StorageBookResponse {
                         outcome: "ERROR".into(),
                         ticket: None,
-                        error_code: Some(format!("FENCING_SQL_ERR: {e}")),
+                        error_code: Some("FENCING_SQL_ERR".into()),
                     }),
                 )
                     .into_response();
@@ -332,96 +514,42 @@ pub async fn internal_book(
         }
     }
 
-    // 2. Idempotency check by request_id
-    if let Ok(Some(r)) = sqlx::query(
-        "SELECT b.id, b.request_id, b.showtime_id, b.seat_id, s.label, b.node_id, b.customer_name, b.price_vnd, b.created_at
-         FROM bookings b JOIN seats s ON s.id = b.seat_id WHERE b.request_id = $1",
-    )
-    .bind(req.request_id)
-    .fetch_optional(&mut *tx)
-    .await
-    {
-        let _ = tx.commit().await;
-        let ticket = TicketDto {
-            ticket_id: r.get("id"),
-            request_id: r.get("request_id"),
-            showtime_id: r.get("showtime_id"),
-            seat_id: r.get("seat_id"),
-            seat_label: r.get("label"),
-            booked_by_node: r.get::<i32, _>("node_id") as NodeId,
-            customer_name: r.get("customer_name"),
-            price_vnd: r.get("price_vnd"),
-            created_at: r.get("created_at"),
-        };
-        return (
-            StatusCode::OK,
-            Json(StorageBookResponse {
-                outcome: "SUCCESS".into(),
-                ticket: Some(ticket),
-                error_code: None,
-            }),
-        )
-            .into_response();
-    }
-
-    // 3. Re-read showtime, seat, authoritative price & existing booking
-    let meta = sqlx::query(
-        "SELECT sh.room_id, sh.price_vnd, st.label
-         FROM showtimes sh JOIN seats st ON st.room_id = sh.room_id
-         WHERE sh.id = $1 AND st.id = $2",
-    )
-    .bind(req.showtime_id)
-    .bind(req.seat_id)
-    .fetch_optional(&mut *tx)
-    .await;
-
-    let (room_id, price_vnd, seat_label): (i64, i64, String) = match meta {
-        Ok(Some(r)) => (r.get("room_id"), r.get("price_vnd"), r.get("label")),
-        Ok(None) => {
-            let _ = tx.rollback().await;
-            return (
-                StatusCode::OK,
-                Json(StorageBookResponse {
-                    outcome: "ERROR".into(),
-                    ticket: None,
-                    error_code: Some("INVALID_SHOWTIME_OR_SEAT".into()),
-                }),
-            )
-                .into_response();
-        }
-        Err(e) => {
-            let _ = tx.rollback().await;
-            return (
-                StatusCode::OK,
-                Json(StorageBookResponse {
-                    outcome: "ERROR".into(),
-                    ticket: None,
-                    error_code: Some(format!("DB_READ_ERR: {e}")),
-                }),
-            )
-                .into_response();
-        }
-    };
-
-    let already = sqlx::query("SELECT id FROM bookings WHERE showtime_id = $1 AND seat_id = $2")
+    // Step 4 (Bug #42): Check existing booking, explicitly handling SQL errors!
+    match sqlx::query("SELECT id FROM bookings WHERE showtime_id = $1 AND seat_id = $2")
         .bind(req.showtime_id)
         .bind(req.seat_id)
         .fetch_optional(&mut *tx)
-        .await;
-
-    if matches!(already, Ok(Some(_))) {
-        let _ = tx.rollback().await;
-        return (
-            StatusCode::OK,
-            Json(StorageBookResponse {
-                outcome: "SEAT_TAKEN".into(),
-                ticket: None,
-                error_code: Some("SEAT_TAKEN".into()),
-            }),
-        )
-            .into_response();
+        .await
+    {
+        Ok(Some(_)) => {
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::OK,
+                Json(StorageBookResponse {
+                    outcome: "SEAT_TAKEN".into(),
+                    ticket: None,
+                    error_code: Some("SEAT_TAKEN".into()),
+                }),
+            )
+                .into_response();
+        }
+        Ok(None) => {}
+        Err(e) => {
+            error!("internal_book seat check error: {e}");
+            let _ = tx.rollback().await;
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(StorageBookResponse {
+                    outcome: "ERROR".into(),
+                    ticket: None,
+                    error_code: Some("DB_READ_ERR".into()),
+                }),
+            )
+                .into_response();
+        }
     }
 
+    // Step 5: INSERT booking & COMMIT (return 503 on uncertain COMMIT failure #33!)
     let booking_id = Uuid::new_v4();
     let ins = sqlx::query(
         "INSERT INTO bookings (id, request_id, showtime_id, seat_id, room_id, node_id, customer_name, price_vnd)
@@ -434,7 +562,7 @@ pub async fn internal_book(
     .bind(req.seat_id)
     .bind(room_id)
     .bind(req.node_id as i32)
-    .bind(&req.customer_name)
+    .bind(req.customer_name.trim())
     .bind(price_vnd)
     .fetch_one(&mut *tx)
     .await;
@@ -443,12 +571,14 @@ pub async fn internal_book(
         Ok(row) => {
             let created_at = row.get("created_at");
             if let Err(e) = tx.commit().await {
+                // Bug #33: MUST return 503 SERVICE_UNAVAILABLE (NEVER 200 OK) on uncertain COMMIT error!
+                error!("internal_book commit error: {e}");
                 return (
-                    StatusCode::OK,
+                    StatusCode::SERVICE_UNAVAILABLE,
                     Json(StorageBookResponse {
                         outcome: "ERROR".into(),
                         ticket: None,
-                        error_code: Some(format!("DB_COMMIT_ERR: {e}")),
+                        error_code: Some("DB_COMMIT_ERR".into()),
                     }),
                 )
                     .into_response();
@@ -460,12 +590,11 @@ pub async fn internal_book(
                 seat_id: req.seat_id,
                 seat_label,
                 booked_by_node: req.node_id,
-                customer_name: req.customer_name,
+                customer_name: req.customer_name.trim().to_string(),
                 price_vnd,
                 created_at,
             };
 
-            // Push live seat map update immediately over WebSocket!
             state.broadcast_ws(&json!({
                 "type": "seat_updated",
                 "run_id": req.run_id,
@@ -486,7 +615,40 @@ pub async fn internal_book(
                 .into_response()
         }
         Err(sqlx::Error::Database(db_err)) if db_err.code().as_deref() == Some("23505") => {
+            let constraint = db_err.constraint().unwrap_or("").to_string();
             let _ = tx.rollback().await;
+            // Bug #42: Distinguish duplicate `request_id` (idempotent retry -> SUCCESS) vs `(showtime_id, seat_id)` (SEAT_TAKEN)!
+            if constraint.contains("request_id") {
+                if let Ok(Some(r)) = sqlx::query(
+                    "SELECT b.id, b.request_id, b.showtime_id, b.seat_id, s.label, b.node_id, b.customer_name, b.price_vnd, b.created_at
+                     FROM bookings b JOIN seats s ON s.id = b.seat_id WHERE b.request_id = $1",
+                )
+                .bind(req.request_id)
+                .fetch_optional(&state.pool)
+                .await
+                {
+                    let ticket = TicketDto {
+                        ticket_id: r.get("id"),
+                        request_id: r.get("request_id"),
+                        showtime_id: r.get("showtime_id"),
+                        seat_id: r.get("seat_id"),
+                        seat_label: r.get("label"),
+                        booked_by_node: r.get::<i32, _>("node_id") as NodeId,
+                        customer_name: r.get("customer_name"),
+                        price_vnd: r.get("price_vnd"),
+                        created_at: r.get("created_at"),
+                    };
+                    return (
+                        StatusCode::OK,
+                        Json(StorageBookResponse {
+                            outcome: "SUCCESS".into(),
+                            ticket: Some(ticket),
+                            error_code: None,
+                        }),
+                    )
+                        .into_response();
+                }
+            }
             (
                 StatusCode::OK,
                 Json(StorageBookResponse {
@@ -498,13 +660,14 @@ pub async fn internal_book(
                 .into_response()
         }
         Err(e) => {
+            error!("internal_book insert error: {e}");
             let _ = tx.rollback().await;
             (
-                StatusCode::OK,
+                StatusCode::SERVICE_UNAVAILABLE,
                 Json(StorageBookResponse {
                     outcome: "ERROR".into(),
                     ticket: None,
-                    error_code: Some(format!("DB_INSERT_ERR: {e}")),
+                    error_code: Some("DB_INSERT_ERR".into()),
                 }),
             )
                 .into_response()
@@ -514,6 +677,7 @@ pub async fn internal_book(
 
 /// Sandbox endpoint (TC17 vs TC18): writes to `sandbox_attempts` (NO UNIQUE(showtime_id, seat_id))
 /// proving Laptop 5 is a passive storage gateway that does NOT coordinate CS!
+/// Hardened for #34, #43, #44, #62.
 pub async fn internal_sandbox_book(
     State(state): State<Arc<MonitorState>>,
     headers: HeaderMap,
@@ -521,6 +685,31 @@ pub async fn internal_sandbox_book(
 ) -> impl IntoResponse {
     if let Err(e) = check_token(&headers, &state.config.internal_token) {
         return e.into_response();
+    }
+    let server_mode = *state.current_fault_mode.read().await;
+    if !state.config.test_mode
+        && !state.config.demo_reset_enabled
+        && server_mode != FaultMode::RaOff
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "SANDBOX_MODE_DISABLED" })),
+        )
+            .into_response();
+    }
+    if req.mode != "RA_ON" && req.mode != "RA_OFF" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INVALID_SANDBOX_MODE" })),
+        )
+            .into_response();
+    }
+    if !(1..=4).contains(&req.node_id) || req.showtime_id <= 0 || req.seat_id <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INVALID_SANDBOX_INPUT" })),
+        )
+            .into_response();
     }
     if req.mode == "RA_ON" && req.use_read_barrier {
         return (
@@ -530,7 +719,35 @@ pub async fn internal_sandbox_book(
             .into_response();
     }
 
-    let existing: i64 = sqlx::query_scalar(
+    // Verify seat belongs to showtime room before writing (#34)
+    let valid_seat = sqlx::query_scalar::<_, i64>(
+        "SELECT 1::bigint FROM showtimes sh JOIN seats st ON st.room_id = sh.room_id
+         WHERE sh.id = $1 AND st.id = $2",
+    )
+    .bind(req.showtime_id)
+    .bind(req.seat_id)
+    .fetch_optional(&state.pool)
+    .await;
+    match valid_seat {
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "INVALID_SHOWTIME_OR_SEAT" })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            error!("internal_sandbox_book seat verify error: {e}");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "DB_UNAVAILABLE" })),
+            )
+                .into_response();
+        }
+    }
+
+    let existing: i64 = match sqlx::query_scalar(
         "SELECT COUNT(*) FROM sandbox_attempts
          WHERE run_id = $1 AND mode = $2 AND showtime_id = $3 AND seat_id = $4 AND outcome = 'SUCCESS'",
     )
@@ -540,25 +757,42 @@ pub async fn internal_sandbox_book(
     .bind(req.seat_id)
     .fetch_one(&state.pool)
     .await
-    .unwrap_or(0);
+    {
+        Ok(c) => c,
+        Err(e) => {
+            error!("internal_sandbox_book count error: {e}");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "DB_READ_ERR" })),
+            )
+                .into_response();
+        }
+    };
 
-    // Optional read barrier ONLY for RA_OFF so all 4 nodes read simultaneously before writing (TC17)!
+    // Optional read barrier ONLY for RA_OFF when >= 2 participants (skip when <= 1 & clean up after #44)!
     if req.mode == "RA_OFF" && req.use_read_barrier {
-        let count = req.expected_participants.unwrap_or(4).max(2);
-        let key = format!("{}:{}:{}", req.run_id, req.showtime_id, req.seat_id);
-        let barrier = {
-            let mut map = state.sandbox_barriers.lock().await;
-            map.entry(key.clone())
-                .or_insert_with(|| Arc::new(Barrier::new(count)))
-                .clone()
-        };
-        let _ = tokio::time::timeout(Duration::from_secs(3), barrier.wait()).await;
+        let count = req.expected_participants.unwrap_or(4);
+        if count >= 2 {
+            let key = format!(
+                "{}:{}:{}:{}",
+                req.run_id, req.showtime_id, req.seat_id, count
+            );
+            let barrier = {
+                let mut map = state.sandbox_barriers.lock().await;
+                map.entry(key.clone())
+                    .or_insert_with(|| Arc::new(Barrier::new(count)))
+                    .clone()
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(3), barrier.wait()).await;
+            // Clean up barrier after release/timeout so future rounds don't reuse stale counts (#44)
+            state.sandbox_barriers.lock().await.remove(&key);
+        }
     } else if req.read_delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(req.read_delay_ms)).await;
+        tokio::time::sleep(Duration::from_millis(req.read_delay_ms.min(10_000))).await;
     }
 
     let outcome = if existing == 0 { "SUCCESS" } else { "REJECTED" };
-    let _ = sqlx::query(
+    if let Err(e) = sqlx::query(
         "INSERT INTO sandbox_attempts (attempt_id, run_id, mode, showtime_id, seat_id, node_id, outcome)
          VALUES ($1, $2, $3, $4, $5, $6, $7)",
     )
@@ -570,17 +804,45 @@ pub async fn internal_sandbox_book(
     .bind(req.node_id as i32)
     .bind(outcome)
     .execute(&state.pool)
-    .await;
+    .await
+    {
+        error!("internal_sandbox_book insert error: {e}");
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "DB_INSERT_ERR" })),
+        )
+            .into_response();
+    }
 
     if outcome == "SUCCESS" {
+        // Bug #43: Check actual success count for this (run_id, mode, showtime_id, seat_id)
+        // so WS broadcasts accurate DOUBLE_BOOKED vs SOLD!
+        let total_mode_success: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM sandbox_attempts
+             WHERE run_id = $1 AND mode = $2 AND showtime_id = $3 AND seat_id = $4 AND outcome = 'SUCCESS'",
+        )
+        .bind(&req.run_id)
+        .bind(&req.mode)
+        .bind(req.showtime_id)
+        .bind(req.seat_id)
+        .fetch_one(&state.pool)
+        .await
+        .unwrap_or(1);
+
+        let ws_db_status = if total_mode_success > 1 {
+            "DOUBLE_BOOKED"
+        } else {
+            "SOLD"
+        };
         state.broadcast_ws(&json!({
             "type": "seat_updated",
             "run_id": req.run_id,
             "showtime_id": req.showtime_id,
             "seat_id": req.seat_id,
-            "db_status": "SOLD",
+            "db_status": ws_db_status,
             "sandbox_mode": req.mode,
-            "node_id": req.node_id
+            "node_id": req.node_id,
+            "success_count": total_mode_success,
         }));
     }
 
@@ -599,11 +861,14 @@ pub async fn internal_sandbox_book(
 pub async fn public_movies(State(state): State<Arc<MonitorState>>) -> impl IntoResponse {
     match query_movies(&state.pool).await {
         Ok(m) => (StatusCode::OK, Json(json!(m))).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("{e}") })),
-        )
-            .into_response(),
+        Err(e) => {
+            error!("public_movies db error: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "DB_UNAVAILABLE" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -613,11 +878,14 @@ pub async fn public_showtimes(
 ) -> impl IntoResponse {
     match query_showtimes(&state.pool, q.movie_id).await {
         Ok(s) => (StatusCode::OK, Json(json!(s))).into_response(),
-        Err(e) => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({ "error": format!("{e}") })),
-        )
-            .into_response(),
+        Err(e) => {
+            error!("public_showtimes db error: {e}");
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({ "error": "DB_UNAVAILABLE" })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -632,34 +900,48 @@ pub async fn public_live_seats(
     Query(q): Query<LiveSeatsQuery>,
 ) -> impl IntoResponse {
     let run_id = match q.run_id {
-        Some(r) if !r.is_empty() => r,
+        Some(r) if !r.trim().is_empty() => r,
         _ => state.expected_run_id.read().await.clone(),
     };
 
     let db_seats = match query_seats(&state.pool, showtime_id).await {
         Ok(s) => s,
         Err(e) => {
+            error!("public_live_seats db error: {e}");
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({ "error": format!("{e}") })),
+                Json(json!({ "error": "DB_UNAVAILABLE" })),
             )
                 .into_response();
         }
     };
 
+    // Fetch authoritative showtime price from PG instead of hardcoding 85000 (#69)
+    let showtime_price: i64 = sqlx::query_scalar("SELECT price_vnd FROM showtimes WHERE id = $1")
+        .bind(showtime_id)
+        .fetch_optional(&state.pool)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(85000);
+
     let overlays: HashMap<ResourceId, shared::RaSeatOverlay> = {
-        let runs = state.runs.lock().expect("runs lock");
+        let runs = lock_or_recover(&state.runs);
         runs.get(&run_id)
             .map(|p| p.overlays.clone())
             .unwrap_or_default()
     };
 
-    // Also overlay RA_OFF sandbox successes for the active run so Live Seat Map visibly shows Double Booking!
+    // Bug #43 & #69: Group sandbox_attempts by (seat_id, mode) so RA_ON and RA_OFF never cross-contaminate
+    // into a false DOUBLE_BOOKED, and pull real attempt_id & created_at from PG!
     let sandbox_rows = sqlx::query(
-        "SELECT seat_id, array_agg(node_id ORDER BY created_at) AS nodes
+        "SELECT seat_id, mode,
+                array_agg(node_id ORDER BY created_at) AS nodes,
+                (array_agg(attempt_id ORDER BY created_at))[1] AS first_attempt_id,
+                MIN(created_at) AS first_created_at
          FROM sandbox_attempts
          WHERE run_id = $1 AND showtime_id = $2 AND outcome = 'SUCCESS'
-         GROUP BY seat_id",
+         GROUP BY seat_id, mode",
     )
     .bind(&run_id)
     .bind(showtime_id)
@@ -667,11 +949,32 @@ pub async fn public_live_seats(
     .await
     .unwrap_or_default();
 
-    let mut sandbox_map: HashMap<i64, Vec<i32>> = HashMap::new();
+    struct SandboxSummary {
+        nodes: Vec<i32>,
+        first_attempt_id: Uuid,
+        first_created_at: DateTime<Utc>,
+    }
+    let mut sandbox_map: HashMap<i64, SandboxSummary> = HashMap::new();
     for r in sandbox_rows {
         let sid: i64 = r.get("seat_id");
         let nodes: Vec<i32> = r.get("nodes");
-        sandbox_map.insert(sid, nodes);
+        let first_attempt_id: Uuid = r.get("first_attempt_id");
+        let first_created_at: DateTime<Utc> = r.get("first_created_at");
+        // If both RA_ON and RA_OFF exist for the same seat, prefer whichever has DOUBLE_BOOKED (len > 1)
+        let replace = match sandbox_map.get(&sid) {
+            Some(prev) => nodes.len() > prev.nodes.len(),
+            None => true,
+        };
+        if replace {
+            sandbox_map.insert(
+                sid,
+                SandboxSummary {
+                    nodes,
+                    first_attempt_id,
+                    first_created_at,
+                },
+            );
+        }
     }
 
     let live_seats: Vec<LiveSeatDto> = db_seats
@@ -681,35 +984,35 @@ pub async fn public_live_seats(
             let ra_overlay = overlays.get(&res).cloned().unwrap_or_default();
             let mut db_status = s.status;
             let mut ticket = s.ticket;
-            if let Some(sb_nodes) = sandbox_map.get(&s.seat_id) {
-                db_status = if sb_nodes.len() > 1 {
+            if let Some(sb) = sandbox_map.get(&s.seat_id) {
+                db_status = if sb.nodes.len() > 1 {
                     "DOUBLE_BOOKED".into()
                 } else {
                     "SOLD".into()
                 };
                 if ticket.is_none() {
                     ticket = Some(TicketDto {
-                        ticket_id: Uuid::nil(),
-                        request_id: Uuid::nil(),
+                        ticket_id: sb.first_attempt_id,
+                        request_id: sb.first_attempt_id,
                         showtime_id,
                         seat_id: s.seat_id,
                         seat_label: s.label.clone(),
-                        booked_by_node: sb_nodes[0] as NodeId,
-                        customer_name: if sb_nodes.len() > 1 {
+                        booked_by_node: sb.nodes[0] as NodeId,
+                        customer_name: if sb.nodes.len() > 1 {
                             format!(
                                 "TRÙNG x{} ({})",
-                                sb_nodes.len(),
-                                sb_nodes
+                                sb.nodes.len(),
+                                sb.nodes
                                     .iter()
                                     .map(|n| format!("N{n}"))
                                     .collect::<Vec<_>>()
                                     .join(",")
                             )
                         } else {
-                            format!("Guest N{}", sb_nodes[0])
+                            format!("Guest N{}", sb.nodes[0])
                         },
-                        price_vnd: 85000,
-                        created_at: chrono::Utc::now(),
+                        price_vnd: showtime_price,
+                        created_at: sb.first_created_at,
                     });
                 }
             }

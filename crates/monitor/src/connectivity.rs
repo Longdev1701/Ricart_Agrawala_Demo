@@ -11,33 +11,72 @@ use shared::{
     INTERNAL_TOKEN_HEADER,
 };
 use std::collections::HashMap;
-use std::net::{IpAddr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::time::sleep;
+use tracing::warn;
 
-/// Pure-Rust non-sending UDP probe to discover this machine's outbound LAN IPv4 address(es).
+fn parse_bind_port(bind_addr: &str) -> u16 {
+    if let Ok(sa) = bind_addr.parse::<SocketAddr>() {
+        return sa.port();
+    }
+    bind_addr
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(8090)
+}
+
+fn is_likely_virtual_ipv4(ip: Ipv4Addr) -> bool {
+    let oct = ip.octets();
+    // Skip loopback (127/8), link-local APIPA (169.254/16), and common WSL2/Hyper-V/Docker bridges (172.17..=31/12)
+    ip.is_loopback()
+        || (oct[0] == 169 && oct[1] == 254)
+        || (oct[0] == 172 && (17..=31).contains(&oct[1]))
+}
+
+/// Pure-Rust non-sending UDP probe to discover this machine's real LAN IPv4 address(es),
+/// prioritizing `192.168.*` & `10.*` and filtering virtual Docker/WSL adapters (#52).
 pub fn detect_lan_urls(bind_addr: &str) -> Vec<String> {
-    let port = bind_addr.rsplit(':').next().unwrap_or("8090");
-    let mut ips: Vec<String> = Vec::new();
+    let port = parse_bind_port(bind_addr);
+    let mut preferred: Vec<String> = Vec::new();
+    let mut fallback: Vec<String> = Vec::new();
+
     for probe in [
-        "8.8.8.8:80",
         "192.168.1.1:80",
+        "192.168.0.1:80",
+        "192.168.137.1:80", // Windows Mobile Hotspot subnet
         "10.0.0.1:80",
+        "8.8.8.8:80",
         "172.16.0.1:80",
     ] {
         if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
             if sock.connect(probe).is_ok() {
                 if let Ok(local) = sock.local_addr() {
-                    let ip = local.ip().to_string();
-                    if !ip.starts_with("127.") && !ip.starts_with("169.254.") && !ips.contains(&ip)
-                    {
-                        ips.push(ip);
+                    if let IpAddr::V4(v4) = local.ip() {
+                        let s = v4.to_string();
+                        if !v4.is_loopback() && !(v4.octets()[0] == 169 && v4.octets()[1] == 254) {
+                            if !is_likely_virtual_ipv4(v4) {
+                                if !preferred.contains(&s) {
+                                    preferred.push(s);
+                                }
+                            } else if !fallback.contains(&s) {
+                                fallback.push(s);
+                            }
+                        }
                     }
                 }
             }
         }
     }
+
+    let mut ips = if !preferred.is_empty() {
+        preferred
+    } else {
+        fallback
+    };
     if ips.is_empty() {
         ips.push("127.0.0.1".to_string());
     }
@@ -46,32 +85,73 @@ pub fn detect_lan_urls(bind_addr: &str) -> Vec<String> {
         .collect()
 }
 
+/// Validates `advertise_host` strictly to prevent SSRF / token leakage (#54):
+/// accepts valid IPv4/IPv6 addresses or clean RFC-1123 hostnames without `/ : @ # ?` or whitespace.
+fn validate_advertise_host(raw: &str) -> Result<String, &'static str> {
+    let host = raw.trim();
+    if host.is_empty() || host.len() > 253 {
+        return Err("INVALID_ADVERTISE_HOST");
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(match ip {
+            IpAddr::V4(v4) => v4.to_string(),
+            IpAddr::V6(v6) => format!("[{v6}]"),
+        });
+    }
+    if host
+        .chars()
+        .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | ':' | '@' | '#' | '?' | '%'))
+    {
+        return Err("INVALID_ADVERTISE_HOST");
+    }
+    let valid_labels = host.split('.').all(|lbl| {
+        !lbl.is_empty()
+            && lbl.len() <= 63
+            && !lbl.starts_with('-')
+            && !lbl.ends_with('-')
+            && lbl.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    });
+    if !valid_labels {
+        return Err("INVALID_ADVERTISE_HOST");
+    }
+    Ok(host.to_string())
+}
+
 pub async fn cluster_info(State(state): State<Arc<MonitorState>>) -> Json<MonitorInfoDto> {
     let run_id = state.expected_run_id.read().await.clone();
+    let fault_mode = *state.current_fault_mode.read().await;
+    let cs_mode = *state.current_cs_mode.read().await;
+    let cs_hold_ms = state.current_cs_hold_ms.load(Ordering::Relaxed);
+    let lease_ttl_ms = state.current_lease_ttl_ms.load(Ordering::Relaxed);
     let registered_nodes = state.peers.read().await.clone();
     let node_labels = state.peer_labels.read().await.clone();
     Json(MonitorInfoDto {
         bind_addr: state.config.bind_addr.clone(),
         lan_urls: detect_lan_urls(&state.config.bind_addr),
         run_id,
+        fault_mode,
+        cs_mode,
+        cs_hold_ms,
+        lease_ttl_ms,
         registered_nodes,
         node_labels,
     })
 }
 
 /// Called by Laptop 1..4 (`POST /internal/cluster/register`) when the user clicks "Kết nối" on Web UI.
-/// Automatically detects the laptop's real LAN IP from the TCP peer address, prevents accidental
-/// overwriting of an active slot owned by another laptop, and syncs all connected Nodes!
+/// Serialized via `register_lock` (#37), SSRF-hardened (#54), and pushes versioned `peers_version`
+/// with bounded retry (#38).
 pub async fn register_node(
     State(state): State<Arc<MonitorState>>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     Json(req): Json<ClusterRegisterRequest>,
 ) -> impl IntoResponse {
-    if headers
-        .get(INTERNAL_TOKEN_HEADER)
-        .and_then(|v| v.to_str().ok())
-        != Some(state.config.internal_token.as_str())
+    if state.config.internal_token.trim().is_empty()
+        || headers
+            .get(INTERNAL_TOKEN_HEADER)
+            .and_then(|v| v.to_str().ok())
+            != Some(state.config.internal_token.as_str())
     {
         return (
             StatusCode::UNAUTHORIZED,
@@ -88,7 +168,12 @@ pub async fn register_node(
     }
 
     let host = match req.advertise_host.as_deref().map(str::trim) {
-        Some(h) if !h.is_empty() => h.to_string(),
+        Some(h) if !h.is_empty() => match validate_advertise_host(h) {
+            Ok(valid) => valid,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+            }
+        },
         _ => match peer_addr.ip() {
             IpAddr::V4(v4) => v4.to_string(),
             IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -108,11 +193,14 @@ pub async fn register_node(
         .map(|s| s.chars().take(32).collect::<String>())
         .unwrap_or_else(|| format!("Máy N{}", req.node_id));
 
-    // Guard: if another laptop already holds this node_id AND is currently alive, return 409 Conflict unless force=true
-    if !req.force {
-        let existing_url = state.peers.read().await.get(&req.node_id).cloned();
-        if let Some(old_url) = existing_url {
-            if old_url != registered_url {
+    // Bug #37: Serialize registration under AsyncMutex so two laptops cannot race on the same slot!
+    let _reg_guard = state.register_lock.lock().await;
+
+    let mut displaced_old_url: Option<String> = None;
+    let existing_url = state.peers.read().await.get(&req.node_id).cloned();
+    if let Some(old_url) = existing_url {
+        if old_url != registered_url {
+            if !req.force {
                 let old_alive = state
                     .http
                     .get(format!("{old_url}/health"))
@@ -143,8 +231,17 @@ pub async fn register_node(
                     )
                         .into_response();
                 }
+            } else {
+                displaced_old_url = Some(old_url);
             }
         }
+    }
+
+    if let Some(ref old_u) = displaced_old_url {
+        warn!(
+            "force=true displaced existing Node {} owner ({}) with {}",
+            req.node_id, old_u, registered_url
+        );
     }
 
     // If this same laptop (same URL) previously held another Node ID, free the old slot automatically
@@ -164,16 +261,19 @@ pub async fn register_node(
         labels.insert(req.node_id, label.clone());
         peers.clone()
     };
+    *state.connectivity_cache.write().await = None;
 
+    let peers_version = state.peers_version.fetch_add(1, Ordering::SeqCst) + 1;
     let run_id = state.expected_run_id.read().await.clone();
     let fault_mode = *state.current_fault_mode.read().await;
     let cs_mode = *state.current_cs_mode.read().await;
     let cs_hold_ms = state.current_cs_hold_ms.load(Ordering::Relaxed);
     let lease_ttl_ms = state.current_lease_ttl_ms.load(Ordering::Relaxed);
 
-    // Push updated full-mesh peer map to all OTHER registered laptops in the background
+    // Bug #38: Push versioned peer map with bounded retry + warning log on failure!
     let sync_payload = ClusterSyncPeersRequest {
         run_id: run_id.clone(),
+        peers_version,
         fault_mode,
         cs_mode,
         cs_hold_ms,
@@ -189,13 +289,27 @@ pub async fn register_node(
         let endpoint = format!("{url}/internal/cluster/sync-peers");
         let payload = sync_payload.clone();
         tokio::spawn(async move {
-            let _ = http
-                .post(&endpoint)
-                .header(INTERNAL_TOKEN_HEADER, &token)
-                .json(&payload)
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await;
+            for attempt in 0u32..3 {
+                let ok = http
+                    .post(&endpoint)
+                    .header(INTERNAL_TOKEN_HEADER, &token)
+                    .json(&payload)
+                    .timeout(Duration::from_secs(3))
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false);
+                if ok {
+                    return;
+                }
+                if attempt < 2 {
+                    sleep(Duration::from_millis(300 * (attempt as u64 + 1))).await;
+                }
+            }
+            warn!(
+                "sync_peers failed after 3 attempts for Node {} ({}) v{}",
+                nid, endpoint, payload.peers_version
+            );
         });
     }
 
@@ -205,6 +319,7 @@ pub async fn register_node(
         "node_id": req.node_id,
         "node_label": label,
         "registered_url": registered_url,
+        "peers_version": peers_version,
         "peers": peers_snapshot,
         "node_labels": labels_snapshot,
     }));
@@ -214,6 +329,7 @@ pub async fn register_node(
         Json(ClusterRegisterResponse {
             ok: true,
             run_id,
+            peers_version,
             fault_mode,
             cs_mode,
             cs_hold_ms,
@@ -226,9 +342,30 @@ pub async fn register_node(
         .into_response()
 }
 
+/// Cached `GET /api/cluster/connectivity` (1.5s TTL) so periodic polls never hammer 4 Nodes (#52).
+pub async fn get_connectivity_cached(
+    State(state): State<Arc<MonitorState>>,
+) -> Json<ConnectivityReportDto> {
+    if let Some((ts, report)) = state.connectivity_cache.read().await.as_ref() {
+        if ts.elapsed() < Duration::from_millis(1500) {
+            return Json(report.clone());
+        }
+    }
+    let report = probe_connectivity_live(&state).await;
+    *state.connectivity_cache.write().await = Some((Instant::now(), report.clone()));
+    Json(report)
+}
+
+/// Live `POST /api/cluster/connectivity/check` always forces a fresh probe and updates cache.
 pub async fn check_connectivity(
     State(state): State<Arc<MonitorState>>,
 ) -> Json<ConnectivityReportDto> {
+    let report = probe_connectivity_live(&state).await;
+    *state.connectivity_cache.write().await = Some((Instant::now(), report.clone()));
+    Json(report)
+}
+
+async fn probe_connectivity_live(state: &Arc<MonitorState>) -> ConnectivityReportDto {
     let expected_run_id = state.expected_run_id.read().await.clone();
     let db_ready = sqlx::query_scalar::<_, i32>("SELECT 1")
         .fetch_one(&state.pool)
@@ -237,10 +374,14 @@ pub async fn check_connectivity(
     let ingest_enabled = state.ingest_enabled.load(Ordering::Relaxed);
     let peers_snapshot = state.peers.read().await.clone();
     let labels_snapshot = state.peer_labels.read().await.clone();
+    let hb_snapshot = state.peer_last_hb.read().await.clone();
 
     let mut handles = Vec::new();
     for node_id in 1..=4u32 {
         let saved_label = labels_snapshot.get(&node_id).cloned().unwrap_or_default();
+        let last_hb_ms = hb_snapshot
+            .get(&node_id)
+            .map(|t| t.elapsed().as_millis() as u64);
         let Some(url) = peers_snapshot.get(&node_id).cloned() else {
             handles.push(tokio::spawn(async move {
                 (
@@ -276,37 +417,52 @@ pub async fn check_connectivity(
             match res {
                 Ok(r) if r.status().is_success() => {
                     let rtt = start.elapsed().as_millis() as u64;
-                    let health = r.json::<NodeHealthDto>().await.ok();
-                    let label = health
-                        .as_ref()
-                        .map(|h| h.node_label.trim())
-                        .filter(|s| !s.is_empty())
-                        .map(String::from)
-                        .unwrap_or(saved_label);
+                    // Bug #52: Require valid NodeHealthDto AND `h.node_id == node_id`!
+                    if let Ok(h) = r.json::<NodeHealthDto>().await {
+                        if h.node_id == node_id {
+                            let label = if h.node_label.trim().is_empty() {
+                                saved_label
+                            } else {
+                                h.node_label.trim().to_string()
+                            };
+                            let dto = NodeConnectivityDto {
+                                node_id,
+                                node_label: label,
+                                url: u,
+                                monitor_reachable: true,
+                                rtt_ms: Some(rtt),
+                                run_id: Some(h.run_id.clone()),
+                                run_id_match: h.run_id == exp_run,
+                                storage_reachable: h.storage_reachable,
+                                epoch: Some(h.epoch),
+                                fault_mode: Some(h.fault_mode),
+                                active_fault: Some(h.active_fault),
+                                // Bug #71: Real elapsed ms since last Heartbeat telemetry received!
+                                last_heartbeat_ms_ago: if h.fault_mode == shared::FaultMode::FdLease
+                                {
+                                    last_hb_ms
+                                } else {
+                                    None
+                                },
+                            };
+                            return (dto, h.peer_health);
+                        }
+                    }
                     let dto = NodeConnectivityDto {
                         node_id,
-                        node_label: label,
+                        node_label: saved_label,
                         url: u,
-                        monitor_reachable: true,
-                        rtt_ms: Some(rtt),
-                        run_id: health.as_ref().map(|h| h.run_id.clone()),
-                        run_id_match: health
-                            .as_ref()
-                            .map(|h| h.run_id == exp_run)
-                            .unwrap_or(false),
-                        storage_reachable: health
-                            .as_ref()
-                            .map(|h| h.storage_reachable)
-                            .unwrap_or(false),
-                        epoch: health.as_ref().map(|h| h.epoch),
-                        fault_mode: health.as_ref().map(|h| h.fault_mode),
-                        active_fault: health.as_ref().map(|h| h.active_fault),
-                        last_heartbeat_ms_ago: health.as_ref().and_then(|h| {
-                            (h.fault_mode == shared::FaultMode::FdLease).then_some(0)
-                        }),
+                        monitor_reachable: false,
+                        rtt_ms: None,
+                        run_id: None,
+                        run_id_match: false,
+                        storage_reachable: false,
+                        epoch: None,
+                        fault_mode: None,
+                        active_fault: None,
+                        last_heartbeat_ms_ago: None,
                     };
-                    let peers_ok = health.map(|h| h.peer_health).unwrap_or_default();
-                    (dto, peers_ok)
+                    (dto, HashMap::new())
                 }
                 _ => {
                     let dto = NodeConnectivityDto {
@@ -353,7 +509,7 @@ pub async fn check_connectivity(
     }
     nodes.sort_by_key(|n| n.node_id);
 
-    Json(ConnectivityReportDto {
+    ConnectivityReportDto {
         checked_at: Utc::now(),
         expected_run_id,
         db_ready,
@@ -362,5 +518,5 @@ pub async fn check_connectivity(
         mesh_matrix,
         mesh_ok_links,
         mesh_total_links: 12,
-    })
+    }
 }
