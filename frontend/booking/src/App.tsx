@@ -309,7 +309,7 @@ export default function App() {
     const loop = async () => {
       if (!alive) return;
       await fetchSeats(selectedShowtimeId, ctrl.signal);
-      if (alive) timer = setTimeout(loop, 2000);
+      if (alive) timer = setTimeout(loop, 1000);
     };
     loop();
     return () => {
@@ -429,12 +429,12 @@ export default function App() {
     return { seatRows: rows, maxSeatCols: maxCols };
   }, [seats]);
 
-  // Remove seats that became SOLD from current selection automatically
+  // Remove seats that became SOLD/DOUBLE_BOOKED from current selection automatically
   useEffect(() => {
     setSelectedSeatIds((prev) =>
       prev.filter((id) => {
         const s = seats.find((x) => x.seat_id === id);
-        return s && s.status !== "SOLD";
+        return s && s.status === "AVAILABLE";
       })
     );
   }, [seats]);
@@ -994,44 +994,61 @@ export default function App() {
                         (r) => r.showtime_id === selectedShowtimeId && r.seat_id === s.seat_id
                       )
                   );
-                  const isMineSold = s.status === "SOLD" && s.ticket?.booked_by_node === status?.node_id;
+                  const optimisticMineSold = Object.values(jobsMap).some(
+                    (j) =>
+                      j.status === "SUCCESS" &&
+                      ((j.tickets &&
+                        j.tickets.some(
+                          (t) => t.showtime_id === selectedShowtimeId && t.seat_id === s.seat_id
+                        )) ||
+                        (j.ticket?.showtime_id === selectedShowtimeId &&
+                          j.ticket?.seat_id === s.seat_id))
+                  );
+                  const isDoubleBooked = s.status === "DOUBLE_BOOKED";
+                  const isSold = s.status === "SOLD" || isDoubleBooked || optimisticMineSold;
+                  const isMineSold =
+                    !isDoubleBooked &&
+                    ((s.status === "SOLD" && s.ticket?.booked_by_node === status?.node_id) ||
+                      (s.status === "AVAILABLE" && optimisticMineSold));
                   const isSeatHeld = localRes?.state === "HELD" || seatJob?.status === "PROCESSING";
                   const isSeatWaiting = localRes?.state === "WANTED" || Boolean(seatJob);
                   const isPicked = selectedSeatIds.includes(s.seat_id);
-                  const cls =
-                    s.status === "SOLD"
-                      ? isMineSold
-                        ? "sold-mine"
-                        : "sold"
-                      : isSeatHeld
-                      ? "held"
-                      : isSeatWaiting
-                      ? "waiting"
-                      : isPicked
-                      ? "selected"
-                      : "available";
-                  const subText =
-                    s.status === "SOLD"
-                      ? isMineSold
-                        ? "Bạn✓"
-                        : `N${s.ticket?.booked_by_node ?? "?"}✓`
-                      : isSeatHeld
-                      ? status?.fault_mode === "RA_OFF"
-                        ? "WRITE"
-                        : "HELD"
-                      : isSeatWaiting
-                      ? seatJob?.status === "BLOCKED"
-                        ? "BLOCK"
-                        : `W ${seatJob?.replies_received ?? 0}/${seatJob?.replies_expected ?? status?.replies_expected ?? 3}`
-                      : isPicked
-                      ? "Chọn ✓"
-                      : "Trống";
+                  const cls = isDoubleBooked
+                    ? "double-booked"
+                    : isSold
+                    ? isMineSold
+                      ? "sold-mine"
+                      : "sold"
+                    : isSeatHeld
+                    ? "held"
+                    : isSeatWaiting
+                    ? "waiting"
+                    : isPicked
+                    ? "selected"
+                    : "available";
+                  const subText = isDoubleBooked
+                    ? "TRÙNG!"
+                    : isSold
+                    ? isMineSold
+                      ? "Bạn✓"
+                      : `N${s.ticket?.booked_by_node ?? "?"}✓`
+                    : isSeatHeld
+                    ? status?.fault_mode === "RA_OFF"
+                      ? "WRITE"
+                      : "HELD"
+                    : isSeatWaiting
+                    ? seatJob?.status === "BLOCKED"
+                      ? "BLOCK"
+                      : `W ${seatJob?.replies_received ?? 0}/${seatJob?.replies_expected ?? status?.replies_expected ?? 3}`
+                    : isPicked
+                    ? "Chọn ✓"
+                    : "Trống";
                   return (
                     <button
                       type="button"
                       key={s.seat_id}
                       className={`seat ${cls}`}
-                      disabled={s.status === "SOLD" || isSeatHeld || isSeatWaiting}
+                      disabled={isSold || isSeatHeld || isSeatWaiting}
                       onClick={() => {
                         setSelectedSeatIds((prev) =>
                           prev.includes(s.seat_id) ? prev.filter((id) => id !== s.seat_id) : [...prev, s.seat_id]
@@ -1048,11 +1065,11 @@ export default function App() {
           </div>
           <div className="seat-legend">
             <span><i className="sw" style={{ background: light ? "#f8fafc" : "#1e293b", borderColor: "#94a3b8" }} />Trống</span>
-            <span><i className="sw" style={{ background: light ? "#dbeafe" : "rgba(37,99,235,0.4)", borderColor: "#38bdf8" }} />Đang chọn</span>
-            <span><i className="sw" style={{ background: light ? "#fef3c7" : "rgba(245,158,11,0.35)", borderColor: "#f59e0b" }} />Chờ CS (WANTED)</span>
-            <span><i className="sw" style={{ background: light ? "#bbf7d0" : "rgba(34,197,94,0.4)", borderColor: "#22c55e" }} />Giữ CS (HELD)</span>
-            <span><i className="sw" style={{ background: light ? "#ede9fe" : "rgba(139,92,246,0.35)", borderColor: "#a78bfa" }} />Vé của bạn</span>
-            <span><i className="sw" style={{ background: light ? "#fee2e2" : "rgba(239,68,68,0.35)", borderColor: "#ef4444" }} />Máy khác đặt</span>
+            <span><i className="sw" style={{ background: "#2563eb", borderColor: "#7dd3fc" }} />Đang chọn</span>
+            <span><i className="sw" style={{ background: "#d97706", borderColor: "#fde047" }} />Chờ CS (WANTED)</span>
+            <span><i className="sw" style={{ background: "#16a34a", borderColor: "#86efac" }} />Giữ CS (HELD)</span>
+            <span><i className="sw" style={{ background: "#7c3aed", borderColor: "#d8b4fe" }} />Vé của bạn</span>
+            <span><i className="sw" style={{ background: "#dc2626", borderColor: "#fca5a5" }} />Máy khác đặt</span>
           </div>
         </div>
 

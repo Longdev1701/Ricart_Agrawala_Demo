@@ -43,7 +43,7 @@ export interface SeatDto {
   seat_id: number;
   room_id: number;
   label: string;
-  status: "AVAILABLE" | "SOLD";
+  status: "AVAILABLE" | "SOLD" | "DOUBLE_BOOKED";
   ticket?: TicketDto | null;
 }
 

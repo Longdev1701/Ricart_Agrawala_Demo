@@ -203,17 +203,98 @@ pub async fn internal_seats(
     if let Err(e) = check_token(&headers, &state.config.internal_token) {
         return e.into_response();
     }
-    match query_seats(&state.pool, showtime_id).await {
-        Ok(s) => (StatusCode::OK, Json(json!(s))).into_response(),
+    let mut seats = match query_seats(&state.pool, showtime_id).await {
+        Ok(s) => s,
         Err(e) => {
             error!("internal_seats db error: {e}");
-            (
+            return (
                 StatusCode::SERVICE_UNAVAILABLE,
                 Json(json!({ "error": "DB_UNAVAILABLE" })),
             )
-                .into_response()
+                .into_response();
+        }
+    };
+
+    // Also merge current run's sandbox_attempts (RA_OFF / sandbox) so Booking Node UI displays
+    // booked & DOUBLE_BOOKED seat colors consistently with Laptop 5 Live Seat Map!
+    let run_id = state.expected_run_id.read().await.clone();
+    let sandbox_rows = sqlx::query(
+        "SELECT seat_id, mode,
+                array_agg(node_id ORDER BY created_at) AS nodes,
+                (array_agg(attempt_id ORDER BY created_at))[1] AS first_attempt_id,
+                MIN(created_at) AS first_created_at
+         FROM sandbox_attempts
+         WHERE run_id = $1 AND showtime_id = $2 AND outcome = 'SUCCESS'
+         GROUP BY seat_id, mode",
+    )
+    .bind(&run_id)
+    .bind(showtime_id)
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_default();
+
+    if !sandbox_rows.is_empty() {
+        let showtime_price: i64 =
+            sqlx::query_scalar("SELECT price_vnd FROM showtimes WHERE id = $1")
+                .bind(showtime_id)
+                .fetch_optional(&state.pool)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(85000);
+
+        let mut sb_map: HashMap<i64, (Vec<i32>, Uuid, DateTime<Utc>)> = HashMap::new();
+        for r in sandbox_rows {
+            let sid: i64 = r.get("seat_id");
+            let nodes: Vec<i32> = r.get("nodes");
+            let aid: Uuid = r.get("first_attempt_id");
+            let cat: DateTime<Utc> = r.get("first_created_at");
+            let replace = match sb_map.get(&sid) {
+                Some(prev) => nodes.len() > prev.0.len(),
+                None => true,
+            };
+            if replace {
+                sb_map.insert(sid, (nodes, aid, cat));
+            }
+        }
+
+        for seat in &mut seats {
+            if let Some((nodes, first_attempt_id, first_created_at)) = sb_map.get(&seat.seat_id) {
+                seat.status = if nodes.len() > 1 {
+                    "DOUBLE_BOOKED".into()
+                } else {
+                    "SOLD".into()
+                };
+                if seat.ticket.is_none() {
+                    seat.ticket = Some(TicketDto {
+                        ticket_id: *first_attempt_id,
+                        request_id: *first_attempt_id,
+                        showtime_id,
+                        seat_id: seat.seat_id,
+                        seat_label: seat.label.clone(),
+                        booked_by_node: nodes[0] as NodeId,
+                        customer_name: if nodes.len() > 1 {
+                            format!(
+                                "TRÙNG x{} ({})",
+                                nodes.len(),
+                                nodes
+                                    .iter()
+                                    .map(|n| format!("N{n}"))
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                        } else {
+                            format!("Guest N{}", nodes[0])
+                        },
+                        price_vnd: showtime_price,
+                        created_at: *first_created_at,
+                    });
+                }
+            }
         }
     }
+
+    (StatusCode::OK, Json(json!(seats))).into_response()
 }
 
 #[derive(Deserialize)]
