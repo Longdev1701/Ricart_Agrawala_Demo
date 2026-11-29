@@ -1,3 +1,4 @@
+use crate::app::{read_or_recover, write_or_recover};
 use reqwest::Client;
 use serde::Serialize;
 use shared::{
@@ -7,6 +8,16 @@ use shared::{
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 use uuid::Uuid;
+
+/// Distinguishes definite pre-BEGIN rejections (safe to release CS) from uncertain
+/// commit/network errors where PostgreSQL may still have committed (#24, #33).
+#[derive(Debug, Clone)]
+pub enum StorageBookError {
+    /// Confirmed never committed (e.g., 4xx validation/run_id mismatch, or 503 DB_BEGIN_ERR).
+    PreBeginUnavailable(String),
+    /// Network timeout, connection reset, or 503 after COMMIT started: outcome is indeterminate.
+    UncertainOutcome(String),
+}
 
 /// Stateless HTTP client to Laptop 5 Storage Gateway (`/internal/storage/*`).
 /// Booking Nodes NEVER hold DATABASE_URL or connect directly to PostgreSQL port 5432.
@@ -29,22 +40,33 @@ impl StorageClient {
     }
 
     pub fn set_base_url(&self, monitor_base_url: String) {
-        let mut g = self.base_url.write().expect("storage base_url lock");
+        let mut g = write_or_recover(&self.base_url);
         *g = monitor_base_url.trim_end_matches('/').to_string();
     }
 
     pub fn base_url(&self) -> String {
-        self.base_url.read().expect("storage base_url lock").clone()
+        read_or_recover(&self.base_url).clone()
     }
 
+    /// Checks Laptop 5 `/health` AND verifies `db_ready == true` (#45).
     pub async fn ping(&self) -> bool {
         let url = format!("{}/health", self.base_url());
-        self.http
+        let Ok(resp) = self
+            .http
             .get(&url)
             .timeout(Duration::from_millis(1200))
             .send()
             .await
-            .map(|r| r.status().is_success())
+        else {
+            return false;
+        };
+        if !resp.status().is_success() {
+            return false;
+        }
+        resp.json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| v.get("db_ready").and_then(|b| b.as_bool()))
             .unwrap_or(false)
     }
 
@@ -56,12 +78,17 @@ impl StorageClient {
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            .map_err(|e| format!("storage_unreachable: {e}"))?
+            .map_err(|_| "STORAGE_UNREACHABLE".to_string())?
             .error_for_status()
-            .map_err(|e| format!("storage_status: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "STORAGE_HTTP_{}",
+                    e.status().map(|s| s.as_u16()).unwrap_or(503)
+                )
+            })?
             .json::<Vec<MovieDto>>()
             .await
-            .map_err(|e| format!("storage_decode: {e}"))
+            .map_err(|_| "STORAGE_DECODE_ERR".to_string())
     }
 
     pub async fn list_showtimes(&self, movie_id: Option<i64>) -> Result<Vec<ShowtimeDto>, String> {
@@ -75,12 +102,17 @@ impl StorageClient {
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            .map_err(|e| format!("storage_unreachable: {e}"))?
+            .map_err(|_| "STORAGE_UNREACHABLE".to_string())?
             .error_for_status()
-            .map_err(|e| format!("storage_status: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "STORAGE_HTTP_{}",
+                    e.status().map(|s| s.as_u16()).unwrap_or(503)
+                )
+            })?
             .json::<Vec<ShowtimeDto>>()
             .await
-            .map_err(|e| format!("storage_decode: {e}"))
+            .map_err(|_| "STORAGE_DECODE_ERR".to_string())
     }
 
     pub async fn list_seats(&self, showtime_id: i64) -> Result<Vec<SeatDto>, String> {
@@ -94,12 +126,17 @@ impl StorageClient {
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            .map_err(|e| format!("storage_unreachable: {e}"))?
+            .map_err(|_| "STORAGE_UNREACHABLE".to_string())?
             .error_for_status()
-            .map_err(|e| format!("storage_status: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "STORAGE_HTTP_{}",
+                    e.status().map(|s| s.as_u16()).unwrap_or(503)
+                )
+            })?
             .json::<Vec<SeatDto>>()
             .await
-            .map_err(|e| format!("storage_decode: {e}"))
+            .map_err(|_| "STORAGE_DECODE_ERR".to_string())
     }
 
     pub async fn get_booking_by_request(
@@ -117,24 +154,84 @@ impl StorageClient {
             .timeout(Duration::from_secs(3))
             .send()
             .await
-            .map_err(|e| format!("storage_unreachable: {e}"))?;
+            .map_err(|_| "STORAGE_UNREACHABLE".to_string())?;
         if resp.status().as_u16() == 404 {
             return Ok(None);
         }
         resp.error_for_status()
-            .map_err(|e| format!("storage_status: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "STORAGE_HTTP_{}",
+                    e.status().map(|s| s.as_u16()).unwrap_or(503)
+                )
+            })?
             .json::<Option<TicketDto>>()
             .await
-            .map_err(|e| format!("storage_decode: {e}"))
+            .map_err(|_| "STORAGE_DECODE_ERR".to_string())
     }
 
+    /// Calls Laptop 5 `/internal/storage/bookings` while distinguishing definite pre-BEGIN
+    /// failures from uncertain commit/network errors (#24, #33).
     pub async fn book_in_cs(
         &self,
         req: &StorageBookRequest,
         timeout: Duration,
-    ) -> Result<StorageBookResponse, String> {
-        self.post_json("/internal/storage/bookings", req, timeout)
+    ) -> Result<StorageBookResponse, StorageBookError> {
+        let url = format!("{}/internal/storage/bookings", self.base_url());
+        let resp = self
+            .http
+            .post(&url)
+            .header(INTERNAL_TOKEN_HEADER, &self.token)
+            .json(req)
+            .timeout(timeout)
+            .send()
             .await
+            .map_err(|e| {
+                if e.is_connect() {
+                    StorageBookError::PreBeginUnavailable("STORAGE_CONNECT_REFUSED".into())
+                } else {
+                    StorageBookError::UncertainOutcome(format!("STORAGE_IO_ERR: {e}"))
+                }
+            })?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return resp
+                .json::<StorageBookResponse>()
+                .await
+                .map_err(|_| StorageBookError::UncertainOutcome("STORAGE_DECODE_ERR".into()));
+        }
+
+        // Parse structured error payload if present
+        let err_code = resp
+            .json::<serde_json::Value>()
+            .await
+            .ok()
+            .and_then(|v| {
+                v.get("error_code")
+                    .or_else(|| v.get("error"))
+                    .and_then(|s| s.as_str())
+                    .map(String::from)
+            })
+            .unwrap_or_else(|| format!("STORAGE_HTTP_{}", status.as_u16()));
+
+        // Definite pre-commit rejections (never committed in PG):
+        if status.is_client_error()
+            || matches!(
+                err_code.as_str(),
+                "DB_BEGIN_ERR"
+                    | "DB_UNAVAILABLE"
+                    | "RUN_ID_MISMATCH"
+                    | "INVALID_NODE_ID"
+                    | "INVALID_FENCING_TOKEN"
+                    | "INVALID_RESOURCE"
+            )
+        {
+            Err(StorageBookError::PreBeginUnavailable(err_code))
+        } else {
+            // e.g. DB_COMMIT_ERR or 502/504 proxy error -> commit outcome is indeterminate!
+            Err(StorageBookError::UncertainOutcome(err_code))
+        }
     }
 
     pub async fn sandbox_book(
@@ -163,11 +260,16 @@ impl StorageClient {
             .timeout(timeout)
             .send()
             .await
-            .map_err(|e| format!("storage_unreachable: {e}"))?
+            .map_err(|_| "STORAGE_UNREACHABLE".to_string())?
             .error_for_status()
-            .map_err(|e| format!("storage_status: {e}"))?
+            .map_err(|e| {
+                format!(
+                    "STORAGE_HTTP_{}",
+                    e.status().map(|s| s.as_u16()).unwrap_or(503)
+                )
+            })?
             .json::<R>()
             .await
-            .map_err(|e| format!("storage_decode: {e}"))
+            .map_err(|_| "STORAGE_DECODE_ERR".to_string())
     }
 }

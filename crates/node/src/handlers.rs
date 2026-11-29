@@ -1,25 +1,31 @@
-use crate::app::{AppState, PeerRuntimeState, MAX_JOBS_PER_SESSION};
+use crate::app::{
+    lock_or_recover, write_or_recover, AppState, PeerRuntimeState, MAX_ACTIVE_INFLIGHT_JOBS,
+    MAX_JOBS_PER_SESSION,
+};
 use crate::booking::run_booking_job;
 use crate::failure_detector::{new_members_set, start_dynamic_rejoin};
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::Json;
+use ra_core::{Action, RaError, State as RaState};
 use serde::Deserialize;
 use serde_json::json;
 use shared::{
-    compute_booking_payload_hash, BookingJobRecord, ClusterConnectRequest, ClusterRegisterRequest,
-    ClusterRegisterResponse, ClusterSyncPeersRequest, CreateBookingAccepted, CreateBookingRequest,
-    CsConfigRequest, DemoResetRequest, EpochPropose, EpochProposeAck, EventKind, FaultKind,
-    FaultMode, FdHeartbeat, FdJoin, FdJoinAck, JobStatus, NodeFaultRequest, NodeHealthDto, NodeId,
-    NodeStatusDto, RaReply, RaRequest, RejoinRequired, ResourceId, ResourceStatusDto,
-    StorageSandboxRequest, TestPrepareRequest, TestSandboxRequest, TestStartRequest,
-    INTERNAL_TOKEN_HEADER, MAJORITY_QUORUM,
+    compute_booking_payload_hash, validate_internal_envelope, BookingJobRecord,
+    ClusterConnectRequest, ClusterRegisterRequest, ClusterRegisterResponse,
+    ClusterSyncPeersRequest, CreateBookingAccepted, CreateBookingRequest, CsConfigRequest,
+    DemoResetRequest, EpochCommit, EpochPropose, EpochProposeAck, EventKind, FaultKind, FaultMode,
+    FdHeartbeat, FdJoin, FdJoinAck, JobStatus, NodeFaultRequest, NodeHealthDto, NodeId,
+    NodeStatusDto, ProtocolError, RaReply, RaRequest, RejoinRequired, ResourceId,
+    ResourceStatusDto, StorageSandboxRequest, TestPrepareRequest, TestSandboxRequest,
+    TestStartRequest, INTERNAL_TOKEN_HEADER, MAJORITY_QUORUM,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use tokio::time::sleep;
 use uuid::Uuid;
 
 fn extract_token(headers: &HeaderMap) -> Option<&str> {
@@ -32,7 +38,7 @@ fn check_token(
     headers: &HeaderMap,
     expected: &str,
 ) -> Result<(), (StatusCode, Json<serde_json::Value>)> {
-    if extract_token(headers) == Some(expected) {
+    if !expected.trim().is_empty() && extract_token(headers) == Some(expected) {
         Ok(())
     } else {
         Err((
@@ -42,11 +48,28 @@ fn check_token(
     }
 }
 
+fn map_protocol_err(err: ProtocolError) -> (StatusCode, Json<serde_json::Value>) {
+    match err {
+        ProtocolError::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({ "error": "UNAUTHORIZED_INTERNAL_TOKEN" })),
+        ),
+        ProtocolError::RunIdMismatch { .. } => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "RUN_ID_MISMATCH" })),
+        ),
+        ProtocolError::InvalidSender(_) | ProtocolError::ReceiverMismatch { .. } => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INVALID_ENVELOPE" })),
+        ),
+    }
+}
+
 // ================= PUBLIC HEALTH & CATALOG PROXIES =================
 
 pub async fn health(State(state): State<Arc<AppState>>) -> Json<NodeHealthDto> {
     let (run_id, epoch, fault_mode, is_synced) = {
-        let eng = state.engine.lock().expect("engine lock");
+        let eng = lock_or_recover(&state.engine);
         (
             eng.run_id.clone(),
             eng.membership.epoch,
@@ -114,10 +137,24 @@ pub async fn create_booking(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateBookingRequest>,
 ) -> impl IntoResponse {
+    if state.shutting_down.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "NODE_SHUTTING_DOWN" })),
+        )
+            .into_response();
+    }
     if req.customer_name.trim().is_empty() || req.showtime_id <= 0 || req.seat_id <= 0 {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "INVALID_BOOKING_INPUT" })),
+        )
+            .into_response();
+    }
+    if !state.is_cluster_connected() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "CLUSTER_NOT_CONNECTED" })),
         )
             .into_response();
     }
@@ -133,26 +170,35 @@ pub async fn create_booking(
     let payload_hash =
         compute_booking_payload_hash(req.showtime_id, req.seat_id, &req.customer_name);
     let resource = ResourceId::new(req.showtime_id, req.seat_id);
+    let self_id = state.node_id();
 
-    let (epoch, expected_replies, is_synced, has_majority, mode) = {
-        let eng = state.engine.lock().expect("engine lock");
+    let (epoch, expected_replies, is_synced, has_majority, member_count, mode) = {
+        let eng = lock_or_recover(&state.engine);
         (
             eng.membership.epoch,
-            eng.membership.expected_replies(state.node_id()),
+            eng.membership.expected_replies(self_id),
             eng.membership.is_synced,
-            eng.membership.has_majority(),
+            eng.membership.has_majority(self_id),
+            eng.membership.active_members.len(),
             eng.membership.mode,
         )
     };
 
-    if !is_synced {
+    if mode != FaultMode::RaOff && !is_synced {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "NODE_SYNCING_REJOIN" })),
         )
             .into_response();
     }
-    if mode == FaultMode::FdLease && !has_majority {
+    if mode == FaultMode::StrictRa && member_count < 4 {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "CLUSTER_INCOMPLETE_STRICT_RA" })),
+        )
+            .into_response();
+    }
+    if mode == FaultMode::FdLease && (!has_majority || !state.has_live_quorum().await) {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "PARTITION_BLOCKED_MINORITY" })),
@@ -160,9 +206,9 @@ pub async fn create_booking(
             .into_response();
     }
 
-    // Idempotency & backpressure check inside JobStore
+    // Idempotency, active concurrency cap & LRU eviction of terminal jobs inside JobStore (#63)
     {
-        let mut jobs = state.jobs.lock().expect("jobs lock");
+        let mut jobs = lock_or_recover(&state.jobs);
         if let Some(existing) = jobs.get(&request_id) {
             if existing.payload_hash != payload_hash {
                 return (
@@ -175,19 +221,57 @@ pub async fn create_booking(
                 StatusCode::ACCEPTED,
                 Json(CreateBookingAccepted {
                     request_id,
+                    node_id: self_id,
                     status: existing.status,
                     resource: existing.resource,
                 }),
             )
                 .into_response();
         }
-        if jobs.len() >= MAX_JOBS_PER_SESSION {
+
+        let active_count = jobs
+            .values()
+            .filter(|j| {
+                matches!(
+                    j.status,
+                    JobStatus::Queued
+                        | JobStatus::Waiting
+                        | JobStatus::Blocked
+                        | JobStatus::Processing
+                )
+            })
+            .count();
+        if active_count >= MAX_ACTIVE_INFLIGHT_JOBS {
             return (
                 StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({ "error": "JOB_STORE_LIMIT_REACHED" })),
+                Json(json!({ "error": "ACTIVE_JOB_LIMIT_REACHED" })),
             )
                 .into_response();
         }
+
+        // Evict oldest completed jobs when history reaches MAX_JOBS_PER_SESSION (#63)
+        if jobs.len() >= MAX_JOBS_PER_SESSION {
+            let mut terminal: Vec<(Uuid, chrono::DateTime<chrono::Utc>)> = jobs
+                .iter()
+                .filter(|(_, j)| {
+                    matches!(
+                        j.status,
+                        JobStatus::Success
+                            | JobStatus::SeatTaken
+                            | JobStatus::Failed
+                            | JobStatus::PartitionBlocked
+                            | JobStatus::Syncing
+                    )
+                })
+                .map(|(&id, j)| (id, j.updated_at))
+                .collect();
+            terminal.sort_by_key(|(_, ts)| *ts);
+            let to_remove = (jobs.len() - MAX_JOBS_PER_SESSION + 1).min(terminal.len());
+            for (id, _) in terminal.into_iter().take(to_remove) {
+                jobs.remove(&id);
+            }
+        }
+
         let rec = BookingJobRecord {
             request_id,
             payload_hash,
@@ -197,7 +281,11 @@ pub async fn create_booking(
             epoch,
             request_ts: None,
             replies_received: 0,
-            replies_expected: expected_replies,
+            replies_expected: if mode == FaultMode::RaOff {
+                0
+            } else {
+                expected_replies
+            },
             received_peers: Vec::new(),
             pending_peers: Vec::new(),
             fencing_token: None,
@@ -219,6 +307,7 @@ pub async fn create_booking(
         StatusCode::ACCEPTED,
         Json(CreateBookingAccepted {
             request_id,
+            node_id: self_id,
             status: JobStatus::Queued,
             resource,
         }),
@@ -230,13 +319,7 @@ pub async fn get_booking_request(
     State(state): State<Arc<AppState>>,
     Path(request_id): Path<Uuid>,
 ) -> impl IntoResponse {
-    let mut job = match state
-        .jobs
-        .lock()
-        .expect("jobs lock")
-        .get(&request_id)
-        .cloned()
-    {
+    let mut job = match lock_or_recover(&state.jobs).get(&request_id).cloned() {
         Some(j) => j,
         None => {
             return (
@@ -247,12 +330,7 @@ pub async fn get_booking_request(
         }
     };
     if job.status == JobStatus::Processing {
-        if let Some(deadline) = state
-            .cs_deadlines
-            .lock()
-            .expect("deadlines lock")
-            .get(&job.resource)
-        {
+        if let Some(deadline) = lock_or_recover(&state.cs_deadlines).get(&job.resource) {
             job.lease_remaining_ms = Some(
                 deadline
                     .saturating_duration_since(Instant::now())
@@ -282,9 +360,10 @@ pub async fn lookup_booking(
 // ================= NODE STATUS, LOCAL FAULT & CS CONTROLS =================
 
 pub async fn node_status(State(state): State<Arc<AppState>>) -> Json<NodeStatusDto> {
-    let deadlines = state.cs_deadlines.lock().expect("deadlines lock").clone();
+    let deadlines = lock_or_recover(&state.cs_deadlines).clone();
+    let self_id = state.node_id();
     let (run_id, clock, epoch, is_synced, fault_mode, active_members, replies_expected, resources) = {
-        let eng = state.engine.lock().expect("engine lock");
+        let eng = lock_or_recover(&state.engine);
         let members: Vec<NodeId> = eng.membership.active_members.iter().copied().collect();
         let res_list: Vec<ResourceStatusDto> = eng
             .resources
@@ -318,7 +397,7 @@ pub async fn node_status(State(state): State<Arc<AppState>>) -> Json<NodeStatusD
             eng.membership.is_synced,
             eng.membership.mode,
             members,
-            eng.membership.expected_replies(state.node_id()),
+            eng.membership.expected_replies(self_id),
             res_list,
         )
     };
@@ -326,16 +405,10 @@ pub async fn node_status(State(state): State<Arc<AppState>>) -> Json<NodeStatusD
     let active_fault = state.fault.read().await.kind;
     let demo_cfg = state.demo_cfg.read().await.clone();
     let peer_health = state.peer_health_list().await;
-    let local_ra_logs = state
-        .local_logs
-        .lock()
-        .expect("local_logs lock")
-        .iter()
-        .cloned()
-        .collect();
+    let local_ra_logs = lock_or_recover(&state.local_logs).iter().cloned().collect();
 
     Json(NodeStatusDto {
-        node_id: state.node_id(),
+        node_id: self_id,
         node_label: state.node_label(),
         bind_addr: state.config.bind_addr.clone(),
         registered_url: state.registered_url(),
@@ -370,9 +443,16 @@ pub async fn set_local_fault(
         )
             .into_response();
     }
+    if !req.drop_rate.is_finite() || !(0.0..=1.0).contains(&req.drop_rate) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INVALID_DROP_RATE" })),
+        )
+            .into_response();
+    }
 
     let (run_id, epoch, clk, mode) = {
-        let eng = state.engine.lock().expect("engine lock");
+        let eng = lock_or_recover(&state.engine);
         (
             eng.run_id.clone(),
             eng.membership.epoch,
@@ -382,11 +462,9 @@ pub async fn set_local_fault(
     };
 
     let prev_had_dead = state.fault.read().await.had_dead_crash;
-    if req.fault == FaultKind::None
-        && req.trigger_rejoin
-        && prev_had_dead
-        && mode == FaultMode::StrictRa
-    {
+    // Bug #21: In STRICT_RA, forbid ANY exit from had_dead_crash (even with trigger_rejoin=false!)
+    // until a coordinated DEMO_RESET creates a fresh run_id.
+    if prev_had_dead && req.fault != FaultKind::Dead && mode == FaultMode::StrictRa {
         state.push_local_log(
             clk,
             "BLOCKED",
@@ -402,9 +480,14 @@ pub async fn set_local_fault(
     {
         let mut f = state.fault.write().await;
         f.kind = req.fault;
-        f.delay_ms = req.delay_ms;
+        f.delay_ms = req.delay_ms.min(60_000);
         f.drop_rate = req.drop_rate;
-        f.blocked_peers = req.blocked_peers.iter().copied().collect::<HashSet<_>>();
+        f.blocked_peers = req
+            .blocked_peers
+            .iter()
+            .copied()
+            .filter(|id| (1..=4).contains(id))
+            .collect::<HashSet<_>>();
         if req.fault == FaultKind::Dead {
             f.had_dead_crash = true;
         } else if req.fault == FaultKind::None {
@@ -413,19 +496,28 @@ pub async fn set_local_fault(
     }
 
     if req.fault == FaultKind::Dead {
-        state
-            .engine
-            .lock()
-            .expect("engine lock")
-            .simulate_crash_ram_loss();
+        // Bug #21: Bump fault_gen, wipe engine RAM, abort sleeping/HELD jobs & clear deadlines!
+        state.fault_gen.fetch_add(1, Ordering::SeqCst);
+        lock_or_recover(&state.engine).simulate_crash_ram_loss();
+        lock_or_recover(&state.cs_deadlines).clear();
+        state.release_all_manual_cs();
+        state.notify_all_ready();
+        state.fail_inflight_jobs("NODE_FAULT_DEAD");
         state.push_local_log(
             clk,
             "FAULT_DEAD",
-            "Tự bật DEAD — ngừng RA & Heartbeat, xóa deferred_queue RAM".into(),
+            "Tự bật DEAD — ngừng RA & Heartbeat, xóa toàn bộ trạng thái RAM".into(),
         );
     } else if req.fault == FaultKind::None {
+        // Bug #23: Reset stale peer heartbeat timers on recovery so healthy peers aren't suspected!
+        let now = Instant::now();
+        *lock_or_recover(&state.fd_started_at) = now;
+        for p in state.peers.write().await.values_mut() {
+            p.last_heartbeat_at = now;
+            p.suspected = false;
+        }
         state.push_local_log(clk, "RECOVERED", "Đã tắt sự cố cục bộ".into());
-        if req.trigger_rejoin && mode == FaultMode::FdLease {
+        if (req.trigger_rejoin || prev_had_dead) && mode == FaultMode::FdLease {
             let st = Arc::clone(&state);
             tokio::spawn(async move {
                 start_dynamic_rejoin(st).await;
@@ -475,11 +567,26 @@ pub async fn set_local_cs_config(
         )
             .into_response();
     }
+    if req.lease_ttl_ms < 500 || req.lease_ttl_ms > 120_000 || req.cs_hold_ms > 60_000 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INVALID_CS_CONFIG_BOUNDS" })),
+        )
+            .into_response();
+    }
     apply_cs_config_internal(&state, &req).await;
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
 pub async fn release_local_cs(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    // Bug #56: Guard manual CS release with DEMO_FAULT_CONTROLS!
+    if !state.config.demo_fault_controls {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "DEMO_FAULT_CONTROLS_DISABLED" })),
+        )
+            .into_response();
+    }
     let released = state.release_all_manual_cs();
     (
         StatusCode::OK,
@@ -489,15 +596,17 @@ pub async fn release_local_cs(State(state): State<Arc<AppState>>) -> impl IntoRe
 }
 
 async fn apply_cs_config_internal(state: &AppState, req: &CsConfigRequest) {
+    let safe_lease = req.lease_ttl_ms.clamp(500, 120_000);
+    let safe_hold = req.cs_hold_ms.min(60_000);
     {
         let mut cfg = state.demo_cfg.write().await;
         cfg.cs_mode = req.cs_mode;
-        cfg.cs_hold_ms = req.cs_hold_ms;
-        cfg.lease_ttl_ms = req.lease_ttl_ms;
+        cfg.cs_hold_ms = safe_hold;
+        cfg.lease_ttl_ms = safe_lease;
     }
     let clk = {
-        let mut eng = state.engine.lock().expect("engine lock");
-        eng.membership.lease_ttl_ms = req.lease_ttl_ms;
+        let mut eng = lock_or_recover(&state.engine);
+        eng.membership.lease_ttl_ms = safe_lease;
         eng.clock.value()
     };
     if req.release_held {
@@ -508,7 +617,7 @@ async fn apply_cs_config_internal(state: &AppState, req: &CsConfigRequest) {
         "CS_CONFIG",
         format!(
             "Cấu hình CS: mode={:?}, hold={}ms, lease={}ms",
-            req.cs_mode, req.cs_hold_ms, req.lease_ttl_ms
+            req.cs_mode, safe_hold, safe_lease
         ),
     );
 }
@@ -520,8 +629,17 @@ pub async fn internal_ra_request(
     headers: HeaderMap,
     Json(req): Json<RaRequest>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_token(&headers, &state.config.internal_token) {
-        return e.into_response();
+    let expected_run_id = state.current_run_id();
+    if let Err(err) = validate_internal_envelope(
+        extract_token(&headers),
+        &state.config.internal_token,
+        &req.run_id,
+        &expected_run_id,
+        req.sender_id,
+        req.receiver_id,
+        state.node_id(),
+    ) {
+        return map_protocol_err(err).into_response();
     }
     let fault_snap = state.fault.read().await.clone();
     if fault_snap.is_dead() || fault_snap.blocks_peer(req.sender_id) {
@@ -532,41 +650,56 @@ pub async fn internal_ra_request(
             .into_response();
     }
 
-    // Touch heartbeat timestamp if peer communicates (False Positive Lag recovery!)
-    if let Some(p) = state.peers.write().await.get_mut(&req.sender_id) {
-        p.last_heartbeat_at = Instant::now();
-        p.suspected = false;
-    }
-
-    let result = {
-        let mut eng = state.engine.lock().expect("engine lock");
-        eng.on_request(&req)
+    let (result, run_id, clk) = {
+        let mut eng = lock_or_recover(&state.engine);
+        let res = eng.on_request(&req);
+        (res, eng.run_id.clone(), eng.clock.value())
     };
     match result {
         Ok(actions) => {
-            let clk = state.engine.lock().expect("engine lock").clock.value();
+            // Bug #55: ONLY refresh peer liveness AFTER envelope & epoch validation succeeded!
+            let sent_rejoin = actions
+                .iter()
+                .any(|a| matches!(a, Action::SendRejoinRequired { .. }));
+            if !sent_rejoin {
+                if let Some(p) = state.peers.write().await.get_mut(&req.sender_id) {
+                    p.last_heartbeat_at = Instant::now();
+                    p.suspected = false;
+                }
+            }
+
             let deferred = actions.iter().any(|a| {
                 matches!(
                     a,
-                    ra_core::Action::EmitEvent {
+                    Action::EmitEvent {
                         kind: EventKind::ReplyDeferred,
                         ..
                     }
                 )
             });
+            let sent_new_reply = actions.iter().any(|a| {
+                matches!(
+                    a,
+                    Action::SendReply {
+                        is_replay: false,
+                        ..
+                    }
+                )
+            });
+            // Bug #64: Only log "SEND_REPLY" when an actual new SendReply action is produced!
             if deferred {
                 state.push_local_log(
                     clk,
                     "DEFER",
                     format!(
-                        "Hoãn REPLY cho N{} (ts={}, {}:{} )",
+                        "Hoãn REPLY cho N{} (ts={}, {}:{})",
                         req.sender_id,
                         req.request_ts,
                         req.resource.showtime_id,
                         req.resource.seat_id
                     ),
                 );
-            } else {
+            } else if sent_new_reply {
                 state.push_local_log(
                     clk,
                     "SEND_REPLY",
@@ -576,9 +709,15 @@ pub async fn internal_ra_request(
                     ),
                 );
             }
-            state.dispatch_actions(actions);
+            state.dispatch_actions(run_id, actions);
             (StatusCode::ACCEPTED, Json(json!({ "ack": true }))).into_response()
         }
+        Err(RaError::EpochAhead) => (
+            // Bug #06: Retryable 503 while syncing / behind sender epoch (nothing cached!)
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "EPOCH_AHEAD_RETRY" })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("{e}") })),
@@ -592,8 +731,17 @@ pub async fn internal_ra_reply(
     headers: HeaderMap,
     Json(reply): Json<RaReply>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_token(&headers, &state.config.internal_token) {
-        return e.into_response();
+    let expected_run_id = state.current_run_id();
+    if let Err(err) = validate_internal_envelope(
+        extract_token(&headers),
+        &state.config.internal_token,
+        &reply.run_id,
+        &expected_run_id,
+        reply.sender_id,
+        reply.receiver_id,
+        state.node_id(),
+    ) {
+        return map_protocol_err(err).into_response();
     }
     let fault_snap = state.fault.read().await.clone();
     if fault_snap.is_dead() || fault_snap.blocks_peer(reply.sender_id) {
@@ -604,13 +752,9 @@ pub async fn internal_ra_reply(
             .into_response();
     }
 
-    if let Some(p) = state.peers.write().await.get_mut(&reply.sender_id) {
-        p.last_heartbeat_at = Instant::now();
-        p.suspected = false;
-    }
-
-    let result = {
-        let mut eng = state.engine.lock().expect("engine lock");
+    let self_id = state.node_id();
+    let (result, snap, run_id, clk) = {
+        let mut eng = lock_or_recover(&state.engine);
         let res = eng.on_reply(&reply);
         let snap = eng
             .resources
@@ -627,37 +771,43 @@ pub async fn internal_ra_reply(
                     a.ts,
                     received,
                     pending,
-                    eng.membership.expected_replies(state.node_id()),
+                    eng.membership.expected_replies(self_id),
                 )
             });
-        (res, snap, eng.clock.value())
+        (res, snap, eng.run_id.clone(), eng.clock.value())
     };
     match result {
-        (Ok(actions), snap, clk) => {
-            if let Some((epoch, ts, received, pending, expected)) = snap {
-                let mut jobs = state.jobs.lock().expect("jobs lock");
-                if let Some(job) = jobs.get_mut(&reply.request_id) {
-                    job.epoch = epoch;
-                    job.request_ts = Some(ts);
-                    job.replies_received = received.len();
-                    job.replies_expected = expected;
-                    job.received_peers = received;
-                    job.pending_peers = pending;
-                    job.updated_at = chrono::Utc::now();
-                }
+        Ok(actions) => {
+            if let Some(p) = state.peers.write().await.get_mut(&reply.sender_id) {
+                p.last_heartbeat_at = Instant::now();
+                p.suspected = false;
             }
-            state.push_local_log(
-                clk,
-                "RECV_REPLY",
-                format!(
-                    "Nhận REPLY từ N{} cho {}:{} [clk={}]",
-                    reply.sender_id, reply.resource.showtime_id, reply.resource.seat_id, clk
-                ),
-            );
-            state.dispatch_actions(actions);
+            if !actions.is_empty() {
+                if let Some((epoch, ts, received, pending, expected)) = snap {
+                    let mut jobs = lock_or_recover(&state.jobs);
+                    if let Some(job) = jobs.get_mut(&reply.request_id) {
+                        job.epoch = epoch;
+                        job.request_ts = Some(ts);
+                        job.replies_received = received.len();
+                        job.replies_expected = expected;
+                        job.received_peers = received;
+                        job.pending_peers = pending;
+                        job.updated_at = chrono::Utc::now();
+                    }
+                }
+                state.push_local_log(
+                    clk,
+                    "RECV_REPLY",
+                    format!(
+                        "Nhận REPLY từ N{} cho {}:{} [clk={}]",
+                        reply.sender_id, reply.resource.showtime_id, reply.resource.seat_id, clk
+                    ),
+                );
+                state.dispatch_actions(run_id, actions);
+            }
             (StatusCode::ACCEPTED, Json(json!({ "ack": true }))).into_response()
         }
-        (Err(e), _, _) => (
+        Err(e) => (
             StatusCode::CONFLICT,
             Json(json!({ "error": format!("{e}") })),
         )
@@ -672,17 +822,24 @@ pub async fn internal_fd_heartbeat(
     headers: HeaderMap,
     Json(hb): Json<FdHeartbeat>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_token(&headers, &state.config.internal_token) {
-        return e.into_response();
+    let expected_run_id = state.current_run_id();
+    let self_id = state.node_id();
+    if let Err(err) = validate_internal_envelope(
+        extract_token(&headers),
+        &state.config.internal_token,
+        &hb.run_id,
+        &expected_run_id,
+        hb.sender_id,
+        hb.receiver_id,
+        self_id,
+    ) {
+        return map_protocol_err(err).into_response();
     }
     let fault_snap = state.fault.read().await.clone();
     if fault_snap.is_dead() || fault_snap.blocks_peer(hb.sender_id) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if state.current_run_id() != hb.run_id {
-        return StatusCode::CONFLICT.into_response();
-    }
-    if state.engine.lock().expect("engine lock").membership.mode != FaultMode::FdLease {
+    if lock_or_recover(&state.engine).membership.mode != FaultMode::FdLease {
         return StatusCode::NO_CONTENT.into_response();
     }
 
@@ -692,88 +849,212 @@ pub async fn internal_fd_heartbeat(
         p.held_resources = hb.held_resources;
     }
 
-    // Adopt higher majority epoch if peer already moved ahead
-    if hb.active_members.len() >= MAJORITY_QUORUM {
-        let actions = {
-            let mut eng = state.engine.lock().expect("engine lock");
+    // Bug #07: Adopt higher epoch from Heartbeat ONLY when accompanied by valid Quorum Proof (>= 3 unique valid voters)!
+    let valid_members = new_members_set(&hb.active_members);
+    let valid_voters = new_members_set(&hb.epoch_voters);
+    if valid_members.len() >= MAJORITY_QUORUM && valid_voters.len() >= MAJORITY_QUORUM {
+        let (run_id, actions, self_excluded) = {
+            let mut eng = lock_or_recover(&state.engine);
             if eng.membership.mode == FaultMode::FdLease && hb.epoch > eng.membership.epoch {
-                let set = new_members_set(&hb.active_members);
-                if set.contains(&state.node_id()) {
-                    eng.apply_epoch_change(hb.epoch, set, "Đồng bộ Epoch từ Heartbeat")
-                } else {
-                    Vec::new()
-                }
+                let excluded = !valid_members.contains(&self_id);
+                let acts = eng.apply_epoch_change(
+                    hb.epoch,
+                    valid_members,
+                    valid_voters,
+                    "Đồng bộ Epoch từ Heartbeat (Quorum Proof)",
+                );
+                (eng.run_id.clone(), acts, excluded)
             } else {
-                Vec::new()
+                (eng.run_id.clone(), Vec::new(), false)
             }
         };
-        state.dispatch_actions(actions);
+        if !actions.is_empty() {
+            state.dispatch_actions(run_id, actions);
+            if self_excluded {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    start_dynamic_rejoin(st).await;
+                });
+            }
+        }
     }
 
     StatusCode::ACCEPTED.into_response()
 }
 
+/// Phase 1 of 2-Phase Majority Epoch Consensus (#07, #19, #20):
+/// ONLY votes (NEVER mutates local epoch!); uses ONLY Heartbeat `p.suspected` (NEVER `/health !p.reachable`),
+/// refuses to evict `self_id`, deduplicates `proposed_members`, and enforces CS Lease wait window!
 pub async fn internal_fd_epoch_propose(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Json(prop): Json<EpochPropose>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_token(&headers, &state.config.internal_token) {
-        return e.into_response();
+    let expected_run_id = state.current_run_id();
+    let self_id = state.node_id();
+    if let Err(err) = validate_internal_envelope(
+        extract_token(&headers),
+        &state.config.internal_token,
+        &prop.run_id,
+        &expected_run_id,
+        prop.proposer_id,
+        prop.receiver_id,
+        self_id,
+    ) {
+        return map_protocol_err(err).into_response();
     }
     let fault_snap = state.fault.read().await.clone();
     if fault_snap.is_dead() || fault_snap.blocks_peer(prop.proposer_id) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if state.current_run_id() != prop.run_id {
-        return StatusCode::CONFLICT.into_response();
+
+    // Bug #19: NEVER vote to evict ourselves!
+    if prop.suspected_peer == self_id || !(1..=4).contains(&prop.suspected_peer) {
+        let cur_epoch = lock_or_recover(&state.engine).membership.epoch;
+        return (
+            StatusCode::OK,
+            Json(EpochProposeAck {
+                accepted: false,
+                voter_id: self_id,
+                current_epoch: cur_epoch,
+            }),
+        )
+            .into_response();
     }
 
-    let peer_suspected = state
+    let (mode, cur_epoch, is_synced, suspect_ms, lease_ms, has_suspected) = {
+        let eng = lock_or_recover(&state.engine);
+        (
+            eng.membership.mode,
+            eng.membership.epoch,
+            eng.membership.is_synced,
+            eng.membership.suspect_timeout_ms,
+            eng.membership.lease_ttl_ms,
+            eng.membership.active_members.contains(&prop.suspected_peer)
+                && eng.membership.active_members.contains(&self_id),
+        )
+    };
+
+    // Bug #19 & #20: Check ONLY Heartbeat FD `p.suspected` (NEVER `/health !p.reachable`),
+    // default `false` if unknown, and verify CS Lease wait window has elapsed if peer may hold CS!
+    let peer_eligible_to_evict = state
         .peers
         .read()
         .await
         .get(&prop.suspected_peer)
-        .map(|p| p.suspected || !p.reachable)
-        .unwrap_or(true);
+        .map(|p| {
+            if !p.suspected {
+                return false;
+            }
+            let elapsed = p.last_heartbeat_at.elapsed().as_millis() as u64;
+            let recently_granted = p
+                .last_reply_granted_at
+                .map(|t| (t.elapsed().as_millis() as u64) <= suspect_ms + lease_ms + 2000)
+                .unwrap_or(false);
+            let may_hold_cs = !p.held_resources.is_empty() || recently_granted;
+            let required_wait = if may_hold_cs {
+                suspect_ms + lease_ms
+            } else {
+                suspect_ms
+            };
+            elapsed >= required_wait
+        })
+        .unwrap_or(false);
 
-    let (accepted, cur_epoch, actions) = {
-        let mut eng = state.engine.lock().expect("engine lock");
-        if eng.membership.mode == FaultMode::FdLease
-            && prop.proposed_epoch > eng.membership.epoch
-            && prop.proposed_members.len() >= MAJORITY_QUORUM
-            && peer_suspected
-        {
-            let set = new_members_set(&prop.proposed_members);
-            let acts = eng.apply_epoch_change(prop.proposed_epoch, set, &prop.reason);
-            (true, eng.membership.epoch, acts)
-        } else {
-            (false, eng.membership.epoch, Vec::new())
-        }
-    };
-
-    if accepted {
-        let clk = state.engine.lock().expect("engine lock").clock.value();
-        state.push_local_log(
-            clk,
-            "EPOCH_CHG",
-            format!(
-                "Đồng ý Epoch {} (đề xuất bởi N{}, loại N{})",
-                cur_epoch, prop.proposer_id, prop.suspected_peer
-            ),
-        );
-        state.dispatch_actions(actions);
-    }
+    // Bug #19: Deduplicate and filter proposed_members BEFORE checking MAJORITY_QUORUM!
+    let proposed_set = new_members_set(&prop.proposed_members);
+    let accepted = mode == FaultMode::FdLease
+        && is_synced
+        && has_suspected
+        && prop.proposed_epoch == cur_epoch + 1
+        && proposed_set.len() >= MAJORITY_QUORUM
+        && proposed_set.contains(&self_id)
+        && !proposed_set.contains(&prop.suspected_peer)
+        && peer_eligible_to_evict;
 
     (
         StatusCode::OK,
         Json(EpochProposeAck {
             accepted,
-            voter_id: state.node_id(),
+            voter_id: self_id,
             current_epoch: cur_epoch,
         }),
     )
         .into_response()
+}
+
+/// Phase 2 of 2-Phase Majority Epoch Consensus (#07):
+/// Commits a new Epoch ONLY when `voters` contains `>= MAJORITY_QUORUM` (3/4) unique valid NodeIds.
+pub async fn internal_fd_epoch_commit(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(commit): Json<EpochCommit>,
+) -> impl IntoResponse {
+    let expected_run_id = state.current_run_id();
+    let self_id = state.node_id();
+    if let Err(err) = validate_internal_envelope(
+        extract_token(&headers),
+        &state.config.internal_token,
+        &commit.run_id,
+        &expected_run_id,
+        commit.proposer_id,
+        commit.receiver_id,
+        self_id,
+    ) {
+        return map_protocol_err(err).into_response();
+    }
+    let fault_snap = state.fault.read().await.clone();
+    if fault_snap.is_dead() || fault_snap.blocks_peer(commit.proposer_id) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
+    let valid_members = new_members_set(&commit.committed_members);
+    let valid_voters = new_members_set(&commit.voters);
+    if valid_members.len() < MAJORITY_QUORUM || valid_voters.len() < MAJORITY_QUORUM {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INSUFFICIENT_QUORUM_PROOF" })),
+        )
+            .into_response();
+    }
+
+    let (run_id, clk, actions, self_excluded) = {
+        let mut eng = lock_or_recover(&state.engine);
+        if eng.membership.mode == FaultMode::FdLease
+            && commit.committed_epoch > eng.membership.epoch
+        {
+            let excluded = !valid_members.contains(&self_id);
+            let acts = eng.apply_epoch_change(
+                commit.committed_epoch,
+                valid_members,
+                valid_voters,
+                &commit.reason,
+            );
+            (eng.run_id.clone(), eng.clock.value(), acts, excluded)
+        } else {
+            (eng.run_id.clone(), eng.clock.value(), Vec::new(), false)
+        }
+    };
+
+    if !actions.is_empty() {
+        state.push_local_log(
+            clk,
+            "EPOCH_CHG",
+            format!(
+                "Commit Epoch {} từ N{} ({})",
+                commit.committed_epoch, commit.proposer_id, commit.reason
+            ),
+        );
+        state.dispatch_actions(run_id, actions);
+        if self_excluded {
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                start_dynamic_rejoin(st).await;
+            });
+        }
+    }
+
+    (StatusCode::ACCEPTED, Json(json!({ "committed": true }))).into_response()
 }
 
 pub async fn internal_fd_join(
@@ -781,36 +1062,62 @@ pub async fn internal_fd_join(
     headers: HeaderMap,
     Json(join_msg): Json<FdJoin>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_token(&headers, &state.config.internal_token) {
-        return e.into_response();
+    let expected_run_id = state.current_run_id();
+    let self_id = state.node_id();
+    if let Err(err) = validate_internal_envelope(
+        extract_token(&headers),
+        &state.config.internal_token,
+        &join_msg.run_id,
+        &expected_run_id,
+        join_msg.joining_node,
+        join_msg.receiver_id,
+        self_id,
+    ) {
+        return map_protocol_err(err).into_response();
     }
     let fault_snap = state.fault.read().await.clone();
     if fault_snap.is_dead() || fault_snap.blocks_peer(join_msg.joining_node) {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    if state.current_run_id() != join_msg.run_id {
-        return StatusCode::CONFLICT.into_response();
+    if !state.has_live_quorum().await {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "PARTITION_BLOCKED_MINORITY" })),
+        )
+            .into_response();
     }
+
+    let (res, run_id) = {
+        let mut eng = lock_or_recover(&state.engine);
+        let r = eng.handle_peer_join(join_msg.joining_node);
+        (r, eng.run_id.clone())
+    };
+    let (ack, actions) = match res {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": format!("{e}") })),
+            )
+                .into_response()
+        }
+    };
 
     if let Some(p) = state.peers.write().await.get_mut(&join_msg.joining_node) {
         p.last_heartbeat_at = Instant::now();
         p.suspected = false;
     }
 
-    let (ack, actions) = {
-        let mut eng = state.engine.lock().expect("engine lock");
-        eng.handle_peer_join(join_msg.joining_node)
-    };
     state.push_local_log(
         ack.clock,
         "JOIN_ACK",
         format!(
-            "Bước 2: Nhận JOIN({}) → Epoch {}, gửi JOIN_ACK & REQUEST bù nếu đang WANTED",
+            "Bước 2: Nhận JOIN({}) → Epoch {}, gửi JOIN_ACK trước rồi mới gửi REQUEST bù",
             join_msg.joining_node, ack.epoch
         ),
     );
-    state.dispatch_actions(actions);
 
+    // Bug #09: Deliver and AWAIT POST /internal/fd/join-ack (with short retry) BEFORE dispatching catch-up REQUESTs!
     if let Some(url) = state
         .peers
         .read()
@@ -818,19 +1125,25 @@ pub async fn internal_fd_join(
         .get(&join_msg.joining_node)
         .map(|p| p.url.clone())
     {
-        let http = state.http.clone();
-        let token = state.config.internal_token.clone();
-        tokio::spawn(async move {
-            let _ = http
+        for attempt in 0u32..3 {
+            let sent = state
+                .http
                 .post(format!("{url}/internal/fd/join-ack"))
-                .header(INTERNAL_TOKEN_HEADER, &token)
+                .header(INTERNAL_TOKEN_HEADER, &state.config.internal_token)
                 .json(&ack)
-                .timeout(Duration::from_millis(1500))
+                .timeout(Duration::from_millis(1200))
                 .send()
                 .await;
-        });
+            if matches!(sent, Ok(r) if r.status().is_success()) {
+                break;
+            }
+            if attempt < 2 {
+                sleep(Duration::from_millis(200)).await;
+            }
+        }
     }
 
+    state.dispatch_actions(run_id, actions);
     StatusCode::ACCEPTED.into_response()
 }
 
@@ -839,29 +1152,48 @@ pub async fn internal_fd_join_ack(
     headers: HeaderMap,
     Json(ack): Json<FdJoinAck>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_token(&headers, &state.config.internal_token) {
-        return e.into_response();
+    let expected_run_id = state.current_run_id();
+    let self_id = state.node_id();
+    if let Err(err) = validate_internal_envelope(
+        extract_token(&headers),
+        &state.config.internal_token,
+        &ack.run_id,
+        &expected_run_id,
+        ack.sender_id,
+        ack.receiver_id,
+        self_id,
+    ) {
+        return map_protocol_err(err).into_response();
     }
-    let actions = {
-        let mut eng = state.engine.lock().expect("engine lock");
-        eng.on_join_ack(&ack)
-    };
-    let (synced, clk, ep) = {
-        let eng = state.engine.lock().expect("engine lock");
+    let fault_snap = state.fault.read().await.clone();
+    if fault_snap.is_dead() || fault_snap.blocks_peer(ack.sender_id) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
+    let (actions, run_id, became_synced, clk, ep) = {
+        let mut eng = lock_or_recover(&state.engine);
+        let was_synced = eng.membership.is_synced;
+        let acts = eng.on_join_ack(&ack);
         (
-            eng.membership.is_synced,
+            acts,
+            eng.run_id.clone(),
+            !was_synced && eng.membership.is_synced,
             eng.clock.value(),
             eng.membership.epoch,
         )
     };
-    if synced {
+    if let Some(p) = state.peers.write().await.get_mut(&ack.sender_id) {
+        p.last_heartbeat_at = Instant::now();
+        p.suspected = false;
+    }
+    if became_synced {
         state.push_local_log(
             clk,
             "SYNCED",
             format!("Bước 3–4: Đủ JOIN_ACK → Clock={clk}, Epoch={ep}, bật is_synced=true!"),
         );
     }
-    state.dispatch_actions(actions);
+    state.dispatch_actions(run_id, actions);
     StatusCode::ACCEPTED.into_response()
 }
 
@@ -870,10 +1202,37 @@ pub async fn internal_fd_rejoin_required(
     headers: HeaderMap,
     Json(msg): Json<RejoinRequired>,
 ) -> impl IntoResponse {
-    if let Err(e) = check_token(&headers, &state.config.internal_token) {
-        return e.into_response();
+    let expected_run_id = state.current_run_id();
+    let self_id = state.node_id();
+    if let Err(err) = validate_internal_envelope(
+        extract_token(&headers),
+        &state.config.internal_token,
+        &msg.run_id,
+        &expected_run_id,
+        msg.sender_id,
+        msg.receiver_id,
+        self_id,
+    ) {
+        return map_protocol_err(err).into_response();
     }
-    let clk = state.engine.lock().expect("engine lock").clock.value();
+    let fault_snap = state.fault.read().await.clone();
+    if fault_snap.is_dead() || fault_snap.blocks_peer(msg.sender_id) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+
+    // Bug #55: Only trigger rejoin if in FD_LEASE, currently is_synced (prevents 3x loop wipe),
+    // AND either peer's epoch is ahead OR we are not in peer's active_members!
+    let (should_rejoin, clk) = {
+        let eng = lock_or_recover(&state.engine);
+        let ok = eng.membership.mode == FaultMode::FdLease
+            && eng.membership.is_synced
+            && (msg.current_epoch > eng.membership.epoch || !msg.active_members.contains(&self_id));
+        (ok, eng.clock.value())
+    };
+    if !should_rejoin {
+        return StatusCode::ACCEPTED.into_response();
+    }
+
     state.push_local_log(
         clk,
         "REJOIN_REQ",
@@ -899,49 +1258,32 @@ pub async fn internal_demo_reset(
     if let Err(e) = check_token(&headers, &state.config.internal_token) {
         return e.into_response();
     }
-
-    // Clear all faults, release any pending manual CS waits, reset EngineState & JobStore
-    *state.fault.write().await = Default::default();
-    state.release_all_manual_cs();
-    state.cs_deadlines.lock().expect("deadlines lock").clear();
-    state.jobs.lock().expect("jobs lock").clear();
-    state.local_logs.lock().expect("local_logs lock").clear();
-    state
-        .ready_notifiers
-        .lock()
-        .expect("notifiers lock")
-        .clear();
-    state.telemetry.reset_sequence();
-
-    {
-        let mut cfg = state.demo_cfg.write().await;
-        cfg.cs_mode = req.cs_mode;
-        cfg.cs_hold_ms = req.cs_hold_ms;
-        cfg.lease_ttl_ms = req.lease_ttl_ms;
-        cfg.artificial_delay_ms = req.artificial_delay_ms;
-        cfg.barrier_hold_outbound = false;
+    if req.new_run_id.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "EMPTY_RUN_ID" })),
+        )
+            .into_response();
     }
 
+    let self_id = state.node_id();
     let mut all_members: BTreeSet<NodeId> = state.peers.read().await.keys().copied().collect();
-    all_members.insert(state.node_id());
+    all_members.insert(self_id);
 
-    let now = Instant::now();
-    for p in state.peers.write().await.values_mut() {
-        p.last_heartbeat_at = now;
-        p.suspected = false;
-        p.held_resources.clear();
-    }
-
-    {
-        let mut eng = state.engine.lock().expect("engine lock");
-        eng.reset(
+    // Bug #11 & #18: reset_runtime_state switches eng.run_id FIRST, then wakes manual_cs & barrier!
+    state
+        .reset_runtime_state(
+            self_id,
             req.new_run_id.clone(),
             req.fault_mode,
             all_members,
-            req.suspect_timeout_ms,
-            req.lease_ttl_ms,
-        );
-    }
+            req.cs_mode,
+            req.cs_hold_ms.min(60_000),
+            req.lease_ttl_ms.clamp(500, 120_000),
+            req.suspect_timeout_ms.clamp(500, 60_000),
+            req.artificial_delay_ms.min(60_000),
+        )
+        .await;
 
     state.push_local_log(
         0,
@@ -974,6 +1316,16 @@ pub async fn internal_demo_cs_config(
     if let Err(e) = check_token(&headers, &state.config.internal_token) {
         return e.into_response();
     }
+    // Bug #63: Respect target_node_id when sent directly to a Node!
+    if let Some(target) = req.target_node_id {
+        if target != state.node_id() {
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "ignored_for_other_node": true })),
+            )
+                .into_response();
+        }
+    }
     apply_cs_config_internal(&state, &req).await;
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
@@ -993,27 +1345,64 @@ pub async fn internal_test_prepare(
     if let Err(e) = check_token(&headers, &state.config.internal_token) {
         return e.into_response();
     }
+    if let Some(ref rid) = req.run_id {
+        if !rid.trim().is_empty() && rid != &state.current_run_id() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "RUN_ID_MISMATCH" })),
+            )
+                .into_response();
+        }
+    }
+
+    let delay = req.delay_ms;
+    let safe_lease = req.lease_ttl_ms.map(|l| l.clamp(500, 120_000));
     {
         let mut cfg = state.demo_cfg.write().await;
-        if let Some(d) = req.delay_ms {
-            cfg.artificial_delay_ms = d;
+        if let Some(d) = delay {
+            cfg.artificial_delay_ms = d.min(60_000);
         }
         if let Some(h) = req.cs_hold_ms {
-            cfg.cs_hold_ms = h;
+            cfg.cs_hold_ms = h.min(60_000);
         }
-        if let Some(l) = req.lease_ttl_ms {
+        if let Some(l) = safe_lease {
             cfg.lease_ttl_ms = l;
         }
         if let Some(b) = req.barrier_hold_outbound {
             cfg.barrier_hold_outbound = b;
-            if !b {
-                state.outbound_barrier.notify_waiters();
+            state.set_outbound_barrier(b);
+        }
+    }
+
+    let mut switched_to_fd = false;
+    {
+        let mut eng = lock_or_recover(&state.engine);
+        if let Some(l) = safe_lease {
+            // Bug #26: Sync eng.membership.lease_ttl_ms alongside demo_cfg.lease_ttl_ms!
+            eng.membership.lease_ttl_ms = l;
+        }
+        if let Some(m) = req.fault_mode {
+            if eng.membership.mode != FaultMode::FdLease && m == FaultMode::FdLease {
+                switched_to_fd = true;
+            }
+            eng.membership.mode = m;
+        } else if let Some(ref sm) = req.sandbox_mode {
+            if sm.eq_ignore_ascii_case("RA_OFF") {
+                eng.membership.mode = FaultMode::RaOff;
             }
         }
     }
-    if let Some(m) = req.fault_mode {
-        state.engine.lock().expect("engine lock").membership.mode = m;
+
+    // Bug #26: Refresh peer heartbeat timers when transitioning into FD_LEASE!
+    if switched_to_fd {
+        let now = Instant::now();
+        *lock_or_recover(&state.fd_started_at) = now;
+        for p in state.peers.write().await.values_mut() {
+            p.last_heartbeat_at = now;
+            p.suspected = false;
+        }
     }
+
     (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
 }
 
@@ -1032,21 +1421,51 @@ pub async fn internal_test_start(
     if let Err(e) = check_token(&headers, &state.config.internal_token) {
         return e.into_response();
     }
+    if let Some(ref rid) = req.run_id {
+        if !rid.trim().is_empty() && rid != &state.current_run_id() {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "RUN_ID_MISMATCH" })),
+            )
+                .into_response();
+        }
+    }
     if req.action.eq_ignore_ascii_case("RELEASE_BARRIER") {
         state.demo_cfg.write().await.barrier_hold_outbound = false;
-        state.outbound_barrier.notify_waiters();
+        state.set_outbound_barrier(false);
         return (StatusCode::OK, Json(json!({ "released": true }))).into_response();
     }
-    let showtime_id = req.showtime_id.unwrap_or(101);
-    let seat_id = req.seat_id.unwrap_or(5);
-    let customer = req
-        .customer_name
-        .unwrap_or_else(|| format!("Guest N{}", state.node_id()));
+
+    // Bug #57 & #70: Accept both spec-compliant nested `booking` object AND flat fields,
+    // returning 400 Bad Request if showtime_id/seat_id are missing or invalid (no hardcoded 101/5!).
+    let (showtime_id, seat_id, customer, client_request_id) = if let Some(b) = req.booking {
+        (
+            b.showtime_id,
+            b.seat_id,
+            b.customer_name,
+            b.client_request_id.or_else(|| Some(Uuid::new_v4())),
+        )
+    } else {
+        let (Some(sh), Some(st)) = (req.showtime_id, req.seat_id) else {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "MISSING_SHOWTIME_OR_SEAT_ID" })),
+            )
+                .into_response();
+        };
+        (
+            sh,
+            st,
+            req.customer_name
+                .unwrap_or_else(|| format!("Guest N{}", state.node_id())),
+            Some(Uuid::new_v4()),
+        )
+    };
     let booking = CreateBookingRequest {
         showtime_id,
         seat_id,
         customer_name: customer,
-        client_request_id: Some(Uuid::new_v4()),
+        client_request_id,
     };
     create_booking(State(state), Json(booking))
         .await
@@ -1058,15 +1477,30 @@ pub async fn internal_test_sandbox_book(
     headers: HeaderMap,
     Json(req): Json<TestSandboxRequest>,
 ) -> impl IntoResponse {
-    if !state.config.test_mode {
+    // Bug #66: Allow live demo sandbox when demo_fault_controls OR test_mode is enabled!
+    if !state.config.test_mode && !state.config.demo_fault_controls {
         return (
             StatusCode::FORBIDDEN,
-            Json(json!({ "error": "TEST_MODE_DISABLED" })),
+            Json(json!({ "error": "SANDBOX_CONTROLS_DISABLED" })),
         )
             .into_response();
     }
     if let Err(e) = check_token(&headers, &state.config.internal_token) {
         return e.into_response();
+    }
+    if req.mode != "RA_ON" && req.mode != "RA_OFF" {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INVALID_SANDBOX_MODE" })),
+        )
+            .into_response();
+    }
+    if req.showtime_id <= 0 || req.seat_id <= 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "INVALID_RESOURCE" })),
+        )
+            .into_response();
     }
     // Spec invariant: NEVER allow use_read_barrier=true inside RA_ON CS (would deadlock!)
     if req.mode == "RA_ON" && req.use_read_barrier {
@@ -1077,13 +1511,23 @@ pub async fn internal_test_sandbox_book(
             .into_response();
     }
 
-    let attempt_id = Uuid::new_v4();
     let run_id = state.current_run_id();
+    if let Some(ref req_rid) = req.run_id {
+        if !req_rid.trim().is_empty() && req_rid != &run_id {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({ "error": "RUN_ID_MISMATCH" })),
+            )
+                .into_response();
+        }
+    }
+
+    let attempt_id = req.attempt_id.unwrap_or_else(Uuid::new_v4);
     let resource = ResourceId::new(req.showtime_id, req.seat_id);
 
     if req.mode == "RA_OFF" {
         let (epoch, clk) = {
-            let eng = state.engine.lock().expect("engine lock");
+            let eng = lock_or_recover(&state.engine);
             (eng.membership.epoch, eng.clock.value())
         };
         let storage_req = StorageSandboxRequest {
@@ -1093,7 +1537,7 @@ pub async fn internal_test_sandbox_book(
             showtime_id: req.showtime_id,
             seat_id: req.seat_id,
             node_id: state.node_id(),
-            read_delay_ms: req.read_delay_ms,
+            read_delay_ms: req.read_delay_ms.min(10_000),
             use_read_barrier: req.use_read_barrier,
             expected_participants: req.expected_participants,
         };
@@ -1151,11 +1595,20 @@ pub async fn internal_test_sandbox_book(
         };
     }
 
-    // RA_ON: acquire full Ricart–Agrawala CS before calling Storage Gateway sandbox_book!
+    // RA_ON: acquire full Ricart–Agrawala CS with bounded timeout & full abort safety (#10, #17, #63)!
+    if state.fault.read().await.is_dead() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "NODE_FAULT_DEAD" })),
+        )
+            .into_response();
+    }
+    let my_fault_gen = state.fault_gen.load(Ordering::SeqCst);
     let gate = state.local_gate(resource);
     let _guard = gate.lock().await;
+
     let begin_res = {
-        let mut eng = state.engine.lock().expect("engine lock");
+        let mut eng = lock_or_recover(&state.engine);
         eng.begin(resource, attempt_id)
     };
     let (_, acts) = match begin_res {
@@ -1168,39 +1621,87 @@ pub async fn internal_test_sandbox_book(
                 .into_response()
         }
     };
-    state.dispatch_actions(acts);
+    state.dispatch_actions(run_id.clone(), acts);
 
-    let notifier = state.get_or_create_notifier(attempt_id);
-    loop {
-        let notified = notifier.notified();
-        let ready = {
-            let eng = state.engine.lock().expect("engine lock");
-            eng.resources
-                .get(&resource)
-                .and_then(|r| r.active.as_ref())
-                .map(|a| a.id == attempt_id && a.pending.is_empty())
-                .unwrap_or(false)
-        };
-        if ready {
-            break;
+    let notifier_guard = state.acquire_ready_notifier(attempt_id);
+    let wait_started = Instant::now();
+    let max_wait = Duration::from_secs(15);
+
+    let enter_acts = loop {
+        let notified = notifier_guard.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        let live_quorum = state.has_live_quorum().await;
+        let dead_or_gen_changed = state.fault_gen.load(Ordering::SeqCst) != my_fault_gen
+            || state.fault.read().await.is_dead();
+        let timed_out = wait_started.elapsed() >= max_wait;
+
+        enum SandboxWait {
+            Entered(Vec<Action>),
+            StillWaiting,
+            Abort(StatusCode, &'static str, Vec<Action>),
         }
-        let _ = tokio::time::timeout(Duration::from_millis(400), notified).await;
-    }
 
-    let enter_acts = {
-        let mut eng = state.engine.lock().expect("engine lock");
-        match eng.try_enter(resource, attempt_id) {
-            Ok((_, a)) => a,
-            Err(e) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(json!({ "error": format!("{e}") })),
+        let step = {
+            let mut eng = lock_or_recover(&state.engine);
+            if eng.run_id != run_id {
+                SandboxWait::Abort(StatusCode::CONFLICT, "SESSION_RESET_ABORT", Vec::new())
+            } else if dead_or_gen_changed {
+                let c = eng.cancel_wanted(resource, attempt_id).unwrap_or_default();
+                SandboxWait::Abort(StatusCode::SERVICE_UNAVAILABLE, "NODE_FAULT_DEAD", c)
+            } else if eng.membership.mode == FaultMode::FdLease
+                && (!eng.membership.has_majority(state.node_id()) || !live_quorum)
+            {
+                let c = eng.cancel_wanted(resource, attempt_id).unwrap_or_default();
+                SandboxWait::Abort(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "PARTITION_BLOCKED_MINORITY",
+                    c,
                 )
-                    .into_response()
+            } else if !eng.membership.is_synced {
+                let c = eng.cancel_wanted(resource, attempt_id).unwrap_or_default();
+                SandboxWait::Abort(StatusCode::SERVICE_UNAVAILABLE, "NODE_SYNCING_REJOIN", c)
+            } else if timed_out {
+                let c = eng.cancel_wanted(resource, attempt_id).unwrap_or_default();
+                SandboxWait::Abort(StatusCode::GATEWAY_TIMEOUT, "SANDBOX_RA_WAIT_TIMEOUT", c)
+            } else {
+                let active_ok = eng
+                    .resources
+                    .get(&resource)
+                    .and_then(|r| r.active.as_ref())
+                    .map(|a| a.id == attempt_id)
+                    .unwrap_or(false);
+                if !active_ok {
+                    SandboxWait::Abort(StatusCode::CONFLICT, "SANDBOX_ABORTED", Vec::new())
+                } else {
+                    match eng.try_enter(resource, attempt_id) {
+                        Ok((_, a)) => SandboxWait::Entered(a),
+                        Err(RaError::NotReadyToEnter) => SandboxWait::StillWaiting,
+                        Err(_) => {
+                            let c = eng.cancel_wanted(resource, attempt_id).unwrap_or_default();
+                            SandboxWait::Abort(StatusCode::CONFLICT, "ENTER_CS_ERR", c)
+                        }
+                    }
+                }
             }
+        };
+
+        match step {
+            SandboxWait::Entered(a) => break a,
+            SandboxWait::Abort(code, err, cancel_acts) => {
+                if !cancel_acts.is_empty() {
+                    state.dispatch_actions(run_id, cancel_acts);
+                }
+                return (code, Json(json!({ "error": err }))).into_response();
+            }
+            SandboxWait::StillWaiting => {}
         }
+
+        let _ = tokio::time::timeout(Duration::from_millis(400), notified).await;
     };
-    state.dispatch_actions(enter_acts);
+    drop(notifier_guard);
+    state.dispatch_actions(run_id.clone(), enter_acts);
 
     let storage_req = StorageSandboxRequest {
         attempt_id,
@@ -1209,23 +1710,27 @@ pub async fn internal_test_sandbox_book(
         showtime_id: req.showtime_id,
         seat_id: req.seat_id,
         node_id: state.node_id(),
-        read_delay_ms: req.read_delay_ms,
+        read_delay_ms: req.read_delay_ms.min(10_000),
         use_read_barrier: false,
         expected_participants: None,
     };
     let res = state.storage.sandbox_book(&storage_req).await;
 
     let (epoch, clk, fin_acts) = {
-        let mut eng = state.engine.lock().expect("engine lock");
+        let mut eng = lock_or_recover(&state.engine);
         let ep = eng.membership.epoch;
         let c = eng.clock.value();
-        let acts = eng.finish(resource, attempt_id).unwrap_or_default();
+        let acts = if eng.run_id == run_id {
+            eng.finish(resource, attempt_id).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         (ep, c, acts)
     };
     match &res {
         Ok(resp) if resp.outcome == "SUCCESS" => {
             state.telemetry.emit(
-                run_id,
+                run_id.clone(),
                 epoch,
                 clk,
                 EventKind::BookingSuccess,
@@ -1246,7 +1751,7 @@ pub async fn internal_test_sandbox_book(
         }
         Ok(resp) => {
             state.telemetry.emit(
-                run_id,
+                run_id.clone(),
                 epoch,
                 clk,
                 EventKind::BookingRejected,
@@ -1267,7 +1772,7 @@ pub async fn internal_test_sandbox_book(
         }
         Err(e) => {
             state.telemetry.emit(
-                run_id,
+                run_id.clone(),
                 epoch,
                 clk,
                 EventKind::BookingError,
@@ -1279,7 +1784,7 @@ pub async fn internal_test_sandbox_book(
             );
         }
     }
-    state.dispatch_actions(fin_acts);
+    state.dispatch_actions(run_id, fin_acts);
 
     match res {
         Ok(resp) => (StatusCode::OK, Json(resp)).into_response(),
@@ -1287,6 +1792,8 @@ pub async fn internal_test_sandbox_book(
     }
 }
 
+/// Graceful shutdown: stops accepting new bookings and waits up to 4s for any active HELD
+/// resources to finish committing and flush deferred REPLYs before stopping (#57).
 pub async fn internal_admin_shutdown(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1294,30 +1801,50 @@ pub async fn internal_admin_shutdown(
     if let Err(e) = check_token(&headers, &state.config.internal_token) {
         return e.into_response();
     }
-    state.shutdown_notify.notify_waiters();
+    state.shutting_down.store(true, Ordering::SeqCst);
+    let st = Arc::clone(&state);
+    tokio::spawn(async move {
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < deadline {
+            let any_held = lock_or_recover(&st.engine)
+                .resources
+                .values()
+                .any(|r| r.current_state() == RaState::Held);
+            if !any_held {
+                break;
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+        st.shutdown_notify.notify_waiters();
+    });
     (StatusCode::OK, Json(json!({ "shutting_down": true }))).into_response()
 }
 
 // ================= DYNAMIC WEB-BASED LAN CLUSTER CONNECT =================
 
-fn normalize_monitor_url(raw: &str) -> String {
-    let trimmed = raw.trim().trim_end_matches('/');
+/// Parses and normalizes Monitor URL via `reqwest::Url`, appending default `:8090` cleanly
+/// to the host authority (never to the path) (#63).
+fn normalize_monitor_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("MONITOR_URL_EMPTY");
+    }
     let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else {
         format!("http://{trimmed}")
     };
-    // Append default :8090 if host has no explicit port
-    if let Some(after_scheme) = with_scheme
-        .strip_prefix("http://")
-        .or_else(|| with_scheme.strip_prefix("https://"))
-    {
-        let host_part = after_scheme.split('/').next().unwrap_or(after_scheme);
-        if !host_part.contains(':') {
-            return format!("{with_scheme}:8090");
-        }
+    let mut url = reqwest::Url::parse(&with_scheme).map_err(|_| "INVALID_MONITOR_URL")?;
+    if url.host_str().is_none() {
+        return Err("INVALID_MONITOR_HOST");
     }
-    with_scheme
+    if url.port().is_none() && url.scheme() == "http" {
+        let _ = url.set_port(Some(8090));
+    }
+    url.set_path("");
+    url.set_query(None);
+    url.set_fragment(None);
+    Ok(url.as_str().trim_end_matches('/').to_string())
 }
 
 fn parse_listen_port(bind_addr: &str) -> u16 {
@@ -1339,13 +1866,14 @@ async fn apply_peer_map(
     lease_ttl_ms: u64,
     peer_urls: &std::collections::BTreeMap<NodeId, String>,
     force_reset: bool,
+    is_reconnect_into_fd: bool,
 ) {
     let now = Instant::now();
     {
         let mut peers = state.peers.write().await;
         peers.retain(|id, _| *id != self_id && peer_urls.contains_key(id));
         for (&id, url) in peer_urls {
-            if id == self_id {
+            if id == self_id || !(1..=4).contains(&id) {
                 continue;
             }
             match peers.get_mut(&id) {
@@ -1364,6 +1892,7 @@ async fn apply_peer_map(
                             last_heartbeat_at: now,
                             suspected: false,
                             held_resources: Vec::new(),
+                            last_reply_granted_at: None,
                         },
                     );
                 }
@@ -1371,26 +1900,61 @@ async fn apply_peer_map(
         }
     }
 
-    {
-        let mut cfg = state.demo_cfg.write().await;
-        cfg.cs_mode = cs_mode;
-        cfg.cs_hold_ms = cs_hold_ms;
-        cfg.lease_ttl_ms = lease_ttl_ms;
-    }
-
-    let mut all_members: BTreeSet<NodeId> = peer_urls.keys().copied().collect();
+    let safe_lease = lease_ttl_ms.clamp(500, 120_000);
+    let safe_hold = cs_hold_ms.min(60_000);
+    let mut all_members: BTreeSet<NodeId> = peer_urls
+        .keys()
+        .copied()
+        .filter(|id| (1..=4).contains(id))
+        .collect();
     all_members.insert(self_id);
 
-    let mut eng = state.engine.lock().expect("engine lock");
-    let needs_reset = force_reset || eng.self_id != self_id || eng.run_id != run_id;
-    eng.self_id = self_id;
+    let (needs_reset, suspect_ms) = {
+        let eng = lock_or_recover(&state.engine);
+        (
+            force_reset || eng.self_id != self_id || eng.run_id != run_id,
+            eng.membership.suspect_timeout_ms,
+        )
+    };
+
     if needs_reset {
-        let suspect_ms = eng.membership.suspect_timeout_ms;
-        eng.reset(run_id, fault_mode, all_members, suspect_ms, lease_ttl_ms);
+        state
+            .reset_runtime_state(
+                self_id,
+                run_id,
+                fault_mode,
+                all_members,
+                cs_mode,
+                safe_hold,
+                safe_lease,
+                suspect_ms,
+                0,
+            )
+            .await;
+        // Bug #22: When reconnecting into an existing FD_LEASE cluster (>= 3 other peers already live),
+        // run the 4-step Dynamic Re-join protocol instead of starting with clock=0 & is_synced=true!
+        if is_reconnect_into_fd && fault_mode == FaultMode::FdLease && peer_urls.len() >= 3 {
+            let st = Arc::clone(state);
+            tokio::spawn(async move {
+                start_dynamic_rejoin(st).await;
+            });
+        }
     } else {
-        eng.membership.active_members = all_members;
-        eng.membership.mode = fault_mode;
-        eng.membership.lease_ttl_ms = lease_ttl_ms;
+        {
+            let mut cfg = state.demo_cfg.write().await;
+            cfg.cs_mode = cs_mode;
+            cfg.cs_hold_ms = safe_hold;
+            cfg.lease_ttl_ms = safe_lease;
+        }
+        let mut eng = lock_or_recover(&state.engine);
+        eng.self_id = self_id;
+        eng.membership.lease_ttl_ms = safe_lease;
+        // Bug #22: In FD_LEASE, do NOT silently overwrite `active_members` from sync-peers;
+        // let the reconnecting node enter cleanly via 4-step Dynamic Re-join (`JOIN`/`JOIN_ACK`)!
+        if eng.membership.mode != FaultMode::FdLease || fault_mode != FaultMode::FdLease {
+            eng.membership.active_members = all_members;
+            eng.membership.mode = fault_mode;
+        }
     }
 }
 
@@ -1405,14 +1969,12 @@ pub async fn cluster_probe(
     State(state): State<Arc<AppState>>,
     Query(q): Query<ClusterProbeQuery>,
 ) -> impl IntoResponse {
-    if q.monitor_url.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Thiếu monitor_url" })),
-        )
-            .into_response();
-    }
-    let monitor_url = normalize_monitor_url(&q.monitor_url);
+    let monitor_url = match normalize_monitor_url(&q.monitor_url) {
+        Ok(u) => u,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, Json(json!({ "error": e }))).into_response();
+        }
+    };
     let url = format!("{monitor_url}/api/cluster/info");
     match state
         .http
@@ -1455,15 +2017,17 @@ pub async fn cluster_connect(
         )
             .into_response();
     }
-    if req.monitor_url.trim().is_empty() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({ "error": "Vui lòng nhập IP của Laptop 5 (Monitor)" })),
-        )
-            .into_response();
-    }
+    let monitor_url = match normalize_monitor_url(&req.monitor_url) {
+        Ok(u) => u,
+        Err(_) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({ "error": "Địa chỉ Laptop 5 (Monitor) không hợp lệ" })),
+            )
+                .into_response();
+        }
+    };
 
-    let monitor_url = normalize_monitor_url(&req.monitor_url);
     let port = parse_listen_port(&state.config.bind_addr);
     let desired_label = req
         .node_label
@@ -1541,14 +2105,14 @@ pub async fn cluster_connect(
 
     // Switch live identity, Monitor URL, Storage Gateway, Telemetry & Peer table
     state.node_id.store(req.node_id, Ordering::SeqCst);
-    *state.node_label.write().expect("node_label lock") = final_label.clone();
-    *state.registered_url.write().expect("registered_url lock") = Some(reg.registered_url.clone());
-    *state.monitor_url.write().expect("monitor_url lock") = monitor_url.clone();
+    *write_or_recover(&state.node_label) = final_label.clone();
+    *write_or_recover(&state.registered_url) = Some(reg.registered_url.clone());
+    *write_or_recover(&state.monitor_url) = monitor_url.clone();
     state.storage.set_base_url(monitor_url.clone());
     state.telemetry.set_identity(req.node_id, &monitor_url);
-    state.telemetry.reset_sequence();
-    state.jobs.lock().expect("jobs lock").clear();
-    *state.fault.write().await = Default::default();
+    state
+        .peers_version
+        .store(reg.peers_version, Ordering::SeqCst);
     state.cluster_connected.store(true, Ordering::SeqCst);
     state.storage_reachable.store(true, Ordering::Relaxed);
 
@@ -1561,6 +2125,7 @@ pub async fn cluster_connect(
         reg.cs_hold_ms,
         reg.lease_ttl_ms,
         &reg.peers,
+        true,
         true,
     )
     .await;
@@ -1595,6 +2160,7 @@ pub async fn cluster_connect(
 }
 
 /// Pushed by Laptop 5 Monitor whenever another laptop connects so all Nodes get updated LAN peer IPs.
+/// Enforces monotonic `peers_version` so out-of-order pushes never overwrite newer peer lists (#38).
 pub async fn internal_cluster_sync_peers(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -1603,6 +2169,20 @@ pub async fn internal_cluster_sync_peers(
     if let Err(e) = check_token(&headers, &state.config.internal_token) {
         return e.into_response();
     }
+    if req.peers_version > 0 {
+        let prev = state.peers_version.load(Ordering::SeqCst);
+        if req.peers_version < prev {
+            return (
+                StatusCode::OK,
+                Json(json!({ "ok": true, "ignored_stale_version": true })),
+            )
+                .into_response();
+        }
+        state
+            .peers_version
+            .fetch_max(req.peers_version, Ordering::SeqCst);
+    }
+
     let self_id = state.node_id();
     apply_peer_map(
         &state,
@@ -1614,10 +2194,11 @@ pub async fn internal_cluster_sync_peers(
         req.lease_ttl_ms,
         &req.peers,
         false,
+        false,
     )
     .await;
 
-    let clk = state.engine.lock().expect("engine lock").clock.value();
+    let clk = lock_or_recover(&state.engine).clock.value();
     let members: Vec<NodeId> = req.peers.keys().copied().collect();
     state.push_local_log(
         clk,

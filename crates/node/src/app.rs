@@ -4,18 +4,34 @@ use crate::telemetry::TelemetrySender;
 use ra_core::{Action, RaEngine};
 use reqwest::Client;
 use shared::{
-    BookingJobRecord, CsMode, EventKind, LocalLogEntry, NodeConfig, NodeId, PeerHealthDto, RaReply,
-    RaRequest, RejoinRequired, ResourceId,
+    BookingJobRecord, CsMode, EventKind, FaultMode, JobStatus, LocalLogEntry, NodeConfig, NodeId,
+    PeerHealthDto, RaReply, RaRequest, RejoinRequired, ResourceId, MAJORITY_QUORUM,
 };
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
-use std::time::Instant;
-use tokio::sync::{Notify, RwLock};
+use std::sync::{
+    Arc, Mutex as StdMutex, MutexGuard, RwLock as StdRwLock, RwLockReadGuard, RwLockWriteGuard,
+};
+use std::time::{Duration, Instant};
+use tokio::sync::{watch, Notify, RwLock};
 use uuid::Uuid;
 
 pub const MAX_JOBS_PER_SESSION: usize = 1000;
+pub const MAX_ACTIVE_INFLIGHT_JOBS: usize = 64;
 pub const MAX_LOCAL_LOGS: usize = 100;
+
+/// Poison-resilient helpers so a panic in one place never cascades into mutex-poison crashes (#64).
+pub fn lock_or_recover<T>(m: &StdMutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn read_or_recover<T>(l: &StdRwLock<T>) -> RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn write_or_recover<T>(l: &StdRwLock<T>) -> RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimeDemoConfig {
@@ -35,6 +51,21 @@ pub struct PeerRuntimeState {
     pub last_heartbeat_at: Instant,
     pub suspected: bool,
     pub held_resources: Vec<ResourceId>,
+    /// Last timestamp when we granted a RA REPLY to this peer (used to enforce CS Lease TTL #20).
+    pub last_reply_granted_at: Option<Instant>,
+}
+
+/// RAII drop guard that cleans up `ready_notifiers[request_id]` when a booking/sandbox job exits (#28).
+pub struct ReadyNotifierGuard {
+    state: Arc<AppState>,
+    request_id: Uuid,
+    pub notify: Arc<Notify>,
+}
+
+impl Drop for ReadyNotifierGuard {
+    fn drop(&mut self) {
+        lock_or_recover(&self.state.ready_notifiers).remove(&self.request_id);
+    }
 }
 
 /// Core shared state for a Booking Node (Laptop 1..4).
@@ -48,6 +79,11 @@ pub struct AppState {
     pub registered_url: StdRwLock<Option<String>>,
     pub monitor_url: StdRwLock<String>,
     pub cluster_connected: AtomicBool,
+    pub shutting_down: AtomicBool,
+    pub fault_gen: AtomicU64,
+    pub peers_version: AtomicU64,
+    pub epoch_propose_inflight: AtomicBool,
+    pub fd_started_at: StdMutex<Instant>,
     pub http: Client,
     pub storage: StorageClient,
     pub telemetry: TelemetrySender,
@@ -57,13 +93,15 @@ pub struct AppState {
     pub local_logs: StdMutex<VecDeque<LocalLogEntry>>,
     pub log_seq: AtomicU64,
     pub ready_notifiers: StdMutex<HashMap<Uuid, Arc<Notify>>>,
-    pub manual_cs_releases: StdMutex<HashMap<ResourceId, Arc<Notify>>>,
+    /// Uses `watch::Sender<bool>` instead of `Notify` to eliminate lost wakeups (#18).
+    pub manual_cs_releases: StdMutex<HashMap<ResourceId, watch::Sender<bool>>>,
     pub cs_deadlines: StdMutex<HashMap<ResourceId, Instant>>,
     pub fault: RwLock<FaultConfig>,
     pub demo_cfg: RwLock<RuntimeDemoConfig>,
     pub peers: RwLock<HashMap<NodeId, PeerRuntimeState>>,
-    pub storage_reachable: std::sync::atomic::AtomicBool,
-    pub outbound_barrier: Arc<Notify>,
+    pub storage_reachable: AtomicBool,
+    /// Uses `watch::Sender<bool>` (`true` = hold outbound REQUESTs) to eliminate lost wakeups (#18).
+    pub outbound_barrier: watch::Sender<bool>,
     pub shutdown_notify: Arc<Notify>,
 }
 
@@ -110,6 +148,7 @@ impl AppState {
                     last_heartbeat_at: now,
                     suspected: false,
                     held_resources: Vec::new(),
+                    last_reply_granted_at: None,
                 },
             );
         }
@@ -130,6 +169,7 @@ impl AppState {
             .unwrap_or_else(|| format!("Máy N{initial_node_id}"));
         let initial_monitor_url = config.monitor_url.clone();
         let initial_connected = config.auto_connected;
+        let (barrier_tx, _barrier_rx) = watch::channel(false);
 
         Arc::new(Self {
             config,
@@ -138,6 +178,11 @@ impl AppState {
             registered_url: StdRwLock::new(None),
             monitor_url: StdRwLock::new(initial_monitor_url),
             cluster_connected: AtomicBool::new(initial_connected),
+            shutting_down: AtomicBool::new(false),
+            fault_gen: AtomicU64::new(0),
+            peers_version: AtomicU64::new(0),
+            epoch_propose_inflight: AtomicBool::new(false),
+            fd_started_at: StdMutex::new(now),
             http,
             storage,
             telemetry,
@@ -152,8 +197,8 @@ impl AppState {
             fault: RwLock::new(FaultConfig::default()),
             demo_cfg: RwLock::new(demo_cfg),
             peers: RwLock::new(peer_map),
-            storage_reachable: std::sync::atomic::AtomicBool::new(false),
-            outbound_barrier: Arc::new(Notify::new()),
+            storage_reachable: AtomicBool::new(false),
+            outbound_barrier: barrier_tx,
             shutdown_notify: Arc::new(Notify::new()),
         })
     }
@@ -163,18 +208,15 @@ impl AppState {
     }
 
     pub fn node_label(&self) -> String {
-        self.node_label.read().expect("node_label lock").clone()
+        read_or_recover(&self.node_label).clone()
     }
 
     pub fn registered_url(&self) -> Option<String> {
-        self.registered_url
-            .read()
-            .expect("registered_url lock")
-            .clone()
+        read_or_recover(&self.registered_url).clone()
     }
 
     pub fn monitor_url(&self) -> String {
-        self.monitor_url.read().expect("monitor_url lock").clone()
+        read_or_recover(&self.monitor_url).clone()
     }
 
     pub fn is_cluster_connected(&self) -> bool {
@@ -182,27 +224,41 @@ impl AppState {
     }
 
     pub fn local_gate(&self, resource: ResourceId) -> Arc<tokio::sync::Mutex<()>> {
-        let mut map = self.local_gates.lock().expect("local_gates lock");
+        let mut map = lock_or_recover(&self.local_gates);
         map.entry(resource)
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
-    pub fn get_or_create_notifier(&self, request_id: Uuid) -> Arc<Notify> {
-        let mut map = self.ready_notifiers.lock().expect("notifiers lock");
-        map.entry(request_id)
-            .or_insert_with(|| Arc::new(Notify::new()))
-            .clone()
+    pub fn acquire_ready_notifier(self: &Arc<Self>, request_id: Uuid) -> ReadyNotifierGuard {
+        let notify = {
+            let mut map = lock_or_recover(&self.ready_notifiers);
+            map.entry(request_id)
+                .or_insert_with(|| Arc::new(Notify::new()))
+                .clone()
+        };
+        ReadyNotifierGuard {
+            state: Arc::clone(self),
+            request_id,
+            notify,
+        }
     }
 
     pub fn notify_ready(&self, request_id: Uuid) {
-        let notify = self
-            .ready_notifiers
-            .lock()
-            .expect("notifiers lock")
+        let notify = lock_or_recover(&self.ready_notifiers)
             .get(&request_id)
             .cloned();
         if let Some(n) = notify {
+            n.notify_waiters();
+        }
+    }
+
+    pub fn notify_all_ready(&self) {
+        let list: Vec<Arc<Notify>> = lock_or_recover(&self.ready_notifiers)
+            .values()
+            .cloned()
+            .collect();
+        for n in list {
             n.notify_waiters();
         }
     }
@@ -216,7 +272,7 @@ impl AppState {
             kind: kind.to_string(),
             message,
         };
-        let mut logs = self.local_logs.lock().expect("local_logs lock");
+        let mut logs = lock_or_recover(&self.local_logs);
         logs.push_front(entry);
         while logs.len() > MAX_LOCAL_LOGS {
             logs.pop_back();
@@ -224,29 +280,139 @@ impl AppState {
     }
 
     pub fn current_run_id(&self) -> String {
-        self.engine.lock().expect("engine lock").run_id.clone()
+        lock_or_recover(&self.engine).run_id.clone()
+    }
+
+    /// Registers a `watch::Receiver<bool>` for ManualHold CS release (zero lost wakeup #18).
+    pub fn register_manual_cs_release(&self, resource: ResourceId) -> watch::Receiver<bool> {
+        let (tx, rx) = watch::channel(false);
+        lock_or_recover(&self.manual_cs_releases).insert(resource, tx);
+        rx
+    }
+
+    pub fn remove_manual_cs_release(&self, resource: ResourceId) {
+        lock_or_recover(&self.manual_cs_releases).remove(&resource);
     }
 
     pub fn release_all_manual_cs(&self) -> usize {
-        let notifiers: Vec<Arc<Notify>> = self
-            .manual_cs_releases
-            .lock()
-            .expect("manual_cs lock")
+        let senders: Vec<watch::Sender<bool>> = lock_or_recover(&self.manual_cs_releases)
             .values()
             .cloned()
             .collect();
-        let cnt = notifiers.len();
-        for n in notifiers {
-            n.notify_waiters();
+        let cnt = senders.len();
+        for tx in senders {
+            let _ = tx.send(true);
         }
         cnt
     }
 
-    pub async fn peer_health_list(&self) -> Vec<PeerHealthDto> {
-        let active_set: BTreeSet<NodeId> = {
-            let eng = self.engine.lock().expect("engine lock");
-            eng.membership.active_members.clone()
+    pub fn set_outbound_barrier(&self, hold: bool) {
+        let _ = self.outbound_barrier.send(hold);
+    }
+
+    /// Real live-quorum check for FD_LEASE (#08):
+    /// After the initial FD warmup window, checks `1 + count(active peers where !suspected) >= MAJORITY_QUORUM`
+    /// so an isolated minority partition genuinely enters `PARTITION_BLOCKED`.
+    pub async fn has_live_quorum(&self) -> bool {
+        let self_id = self.node_id();
+        let (mode, is_synced, active_members, suspect_ms) = {
+            let eng = lock_or_recover(&self.engine);
+            (
+                eng.membership.mode,
+                eng.membership.is_synced,
+                eng.membership.active_members.clone(),
+                eng.membership.suspect_timeout_ms,
+            )
         };
+        if mode != FaultMode::FdLease {
+            return true;
+        }
+        if !is_synced
+            || !active_members.contains(&self_id)
+            || active_members.len() < MAJORITY_QUORUM
+        {
+            return false;
+        }
+        let elapsed_since_start = lock_or_recover(&self.fd_started_at).elapsed();
+        if elapsed_since_start < Duration::from_millis(suspect_ms) {
+            return true;
+        }
+        let peers = self.peers.read().await;
+        let alive_others = active_members
+            .iter()
+            .filter(|&&id| id != self_id)
+            .filter(|id| peers.get(id).map(|p| !p.suspected).unwrap_or(false))
+            .count();
+        1 + alive_others >= MAJORITY_QUORUM
+    }
+
+    /// Coordinated full RAM reset in safe order (#11, #18, #22, #63):
+    /// MUST switch `eng.run_id` & `fault_gen` BEFORE releasing ManualHold / outbound_barrier!
+    #[allow(clippy::too_many_arguments)]
+    pub async fn reset_runtime_state(
+        &self,
+        self_id: NodeId,
+        new_run_id: String,
+        fault_mode: FaultMode,
+        all_members: BTreeSet<NodeId>,
+        cs_mode: CsMode,
+        cs_hold_ms: u64,
+        lease_ttl_ms: u64,
+        suspect_timeout_ms: u64,
+        artificial_delay_ms: u64,
+    ) {
+        // 1. Bump fault_gen & switch engine run_id FIRST so waking jobs see the new run_id immediately (#11)
+        self.fault_gen.fetch_add(1, Ordering::SeqCst);
+        {
+            let mut eng = lock_or_recover(&self.engine);
+            eng.self_id = self_id;
+            eng.reset(
+                new_run_id,
+                fault_mode,
+                all_members,
+                suspect_timeout_ms,
+                lease_ttl_ms,
+            );
+        }
+
+        // 2. Clear faults, runtime config, peer FD timers & RAM caches
+        *self.fault.write().await = FaultConfig::default();
+        {
+            let mut cfg = self.demo_cfg.write().await;
+            cfg.cs_mode = cs_mode;
+            cfg.cs_hold_ms = cs_hold_ms;
+            cfg.lease_ttl_ms = lease_ttl_ms;
+            cfg.artificial_delay_ms = artificial_delay_ms;
+            cfg.barrier_hold_outbound = false;
+        }
+        let now = Instant::now();
+        *lock_or_recover(&self.fd_started_at) = now;
+        for p in self.peers.write().await.values_mut() {
+            p.last_heartbeat_at = now;
+            p.suspected = false;
+            p.held_resources.clear();
+            p.last_reply_granted_at = None;
+        }
+
+        lock_or_recover(&self.cs_deadlines).clear();
+        lock_or_recover(&self.jobs).clear();
+        lock_or_recover(&self.local_logs).clear();
+        lock_or_recover(&self.local_gates).clear();
+        self.telemetry.reset_sequence();
+
+        // 3. ONLY AFTER engine & run_id are reset: wake all waiting tasks cleanly (#11, #18)
+        self.release_all_manual_cs();
+        lock_or_recover(&self.manual_cs_releases).clear();
+        self.set_outbound_barrier(false);
+        self.notify_all_ready();
+        lock_or_recover(&self.ready_notifiers).clear();
+    }
+
+    pub async fn peer_health_list(&self) -> Vec<PeerHealthDto> {
+        let active_set: BTreeSet<NodeId> = lock_or_recover(&self.engine)
+            .membership
+            .active_members
+            .clone();
         let peers = self.peers.read().await;
         let mut out: Vec<PeerHealthDto> = peers
             .iter()
@@ -264,9 +430,10 @@ impl AppState {
         out
     }
 
-    /// Executes pure `ra-core` actions OUTSIDE the `EngineState` lock.
-    pub fn dispatch_actions(self: &Arc<Self>, actions: Vec<Action>) {
-        let run_id = self.current_run_id();
+    /// Executes pure `ra-core` actions OUTSIDE the `EngineState` lock using the `run_id`
+    /// captured atomically inside the `EngineState` lock (#28).
+    pub fn dispatch_actions(self: &Arc<Self>, run_id: String, actions: Vec<Action>) {
+        let self_id = self.node_id();
         for action in actions {
             match action {
                 Action::SendRequest(req) => {
@@ -275,10 +442,16 @@ impl AppState {
                         crate::transport::send_request_with_retry(st, req).await;
                     });
                 }
-                Action::SendReply(rep) => {
+                Action::SendReply { reply, is_replay } => {
                     let st = Arc::clone(self);
+                    let to = reply.receiver_id;
                     tokio::spawn(async move {
-                        crate::transport::send_reply_with_retry(st, rep).await;
+                        if !is_replay {
+                            if let Some(p) = st.peers.write().await.get_mut(&to) {
+                                p.last_reply_granted_at = Some(Instant::now());
+                            }
+                        }
+                        crate::transport::send_reply_with_retry(st, reply, is_replay).await;
                     });
                 }
                 Action::SendRejoinRequired {
@@ -290,7 +463,8 @@ impl AppState {
                     let st = Arc::clone(self);
                     let msg = RejoinRequired {
                         run_id: run_id.clone(),
-                        sender_id: self.node_id(),
+                        sender_id: self_id,
+                        receiver_id: to,
                         current_epoch,
                         clock,
                         active_members,
@@ -330,7 +504,7 @@ impl AppState {
 
     pub fn sync_job_from_engine(&self, request_id: Uuid, resource: ResourceId) {
         let snap = {
-            let eng = self.engine.lock().expect("engine lock");
+            let eng = lock_or_recover(&self.engine);
             eng.resources
                 .get(&resource)
                 .and_then(|r| r.active.as_ref())
@@ -350,7 +524,7 @@ impl AppState {
                 })
         };
         if let Some((epoch, ts, received, pending, expected)) = snap {
-            let mut jobs = self.jobs.lock().expect("jobs lock");
+            let mut jobs = lock_or_recover(&self.jobs);
             if let Some(job) = jobs.get_mut(&request_id) {
                 job.epoch = epoch;
                 job.request_ts = Some(ts);
@@ -362,9 +536,25 @@ impl AppState {
             }
         }
     }
+
+    /// Fails all non-terminal jobs immediately (used when DEAD fault is injected #21).
+    pub fn fail_inflight_jobs(&self, reason: &str) {
+        let mut jobs = lock_or_recover(&self.jobs);
+        let now = chrono::Utc::now();
+        for job in jobs.values_mut() {
+            if matches!(
+                job.status,
+                JobStatus::Queued | JobStatus::Waiting | JobStatus::Blocked | JobStatus::Processing
+            ) {
+                job.status = JobStatus::Failed;
+                job.error_code = Some(reason.to_string());
+                job.lease_remaining_ms = None;
+                job.updated_at = now;
+            }
+        }
+    }
 }
 
-#[allow(dead_code)]
 pub fn emit_sent_event(
     state: &AppState,
     kind: EventKind,

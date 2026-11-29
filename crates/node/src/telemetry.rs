@@ -1,12 +1,13 @@
+use crate::app::{read_or_recover, write_or_recover};
 use chrono::Utc;
 use reqwest::Client;
-use serde_json::Value;
+use serde_json::{json, Value};
 use shared::{EventKind, NodeId, ResourceId, TelemetryEvent, INTERNAL_TOKEN_HEADER};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
-use tracing::debug;
+use tracing::{debug, warn};
 use uuid::Uuid;
 
 /// Asynchronous non-blocking telemetry sender.
@@ -33,7 +34,16 @@ impl TelemetrySender {
             "{}/internal/events",
             monitor_url.trim_end_matches('/')
         )));
+        let node_id_arc = Arc::new(AtomicU32::new(node_id));
+        let seq = Arc::new(AtomicU64::new(0));
+        let dropped = Arc::new(AtomicU64::new(0));
+        let started_at = Instant::now();
+
         let ep_bg = Arc::clone(&endpoint);
+        let node_id_bg = Arc::clone(&node_id_arc);
+        let seq_bg = Arc::clone(&seq);
+        let dropped_bg = Arc::clone(&dropped);
+
         tokio::spawn(async move {
             while let Some(first) = rx.recv().await {
                 let mut batch = vec![first];
@@ -43,7 +53,31 @@ impl TelemetrySender {
                         Err(_) => break,
                     }
                 }
-                let url = ep_bg.read().expect("telemetry endpoint lock").clone();
+
+                // If previous sends dropped events due to backpressure, append TelemetryDropped marker (#64).
+                let dropped_now = dropped_bg.swap(0, Ordering::Relaxed);
+                if dropped_now > 0 {
+                    let ref_ev = &batch[0];
+                    let drop_seq = seq_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                    batch.push(TelemetryEvent {
+                        event_id: Uuid::new_v4(),
+                        run_id: ref_ev.run_id.clone(),
+                        node_id: node_id_bg.load(Ordering::SeqCst),
+                        node_seq: drop_seq,
+                        epoch: ref_ev.epoch,
+                        clock: ref_ev.clock,
+                        mono_ms: started_at.elapsed().as_millis() as u64,
+                        kind: EventKind::TelemetryDropped,
+                        peer_id: None,
+                        request_id: None,
+                        message_id: None,
+                        resource: None,
+                        local_time: Utc::now(),
+                        data: json!({ "dropped_count": dropped_now }),
+                    });
+                }
+
+                let url = read_or_recover(&ep_bg).clone();
                 let res = http
                     .post(&url)
                     .header(INTERNAL_TOKEN_HEADER, &internal_token)
@@ -51,25 +85,34 @@ impl TelemetrySender {
                     .timeout(Duration::from_millis(1500))
                     .send()
                     .await;
-                if let Err(e) = res {
-                    debug!("telemetry_send_failed (non-fatal): {}", e);
+                match res {
+                    Ok(resp) if !resp.status().is_success() => {
+                        warn!(
+                            "telemetry_http_error (non-fatal): status={}",
+                            resp.status().as_u16()
+                        );
+                    }
+                    Err(e) => {
+                        debug!("telemetry_send_failed (non-fatal): {}", e);
+                    }
+                    Ok(_) => {}
                 }
             }
         });
 
         Self {
-            node_id: Arc::new(AtomicU32::new(node_id)),
+            node_id: node_id_arc,
             endpoint,
-            started_at: Instant::now(),
-            seq: Arc::new(AtomicU64::new(0)),
-            dropped: Arc::new(AtomicU64::new(0)),
+            started_at,
+            seq,
+            dropped,
             tx,
         }
     }
 
     pub fn set_identity(&self, node_id: NodeId, monitor_url: &str) {
         self.node_id.store(node_id, Ordering::SeqCst);
-        let mut g = self.endpoint.write().expect("telemetry endpoint lock");
+        let mut g = write_or_recover(&self.endpoint);
         *g = format!("{}/internal/events", monitor_url.trim_end_matches('/'));
     }
 

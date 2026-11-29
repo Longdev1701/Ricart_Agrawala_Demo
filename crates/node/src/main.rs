@@ -8,8 +8,9 @@ mod telemetry;
 mod transport;
 
 use app::AppState;
-use axum::routing::{get, post};
-use axum::Router;
+use axum::http::StatusCode;
+use axum::routing::{any, get, post};
+use axum::{Json, Router};
 use serde_json::json;
 use shared::{EventKind, NodeConfig};
 use std::path::PathBuf;
@@ -17,6 +18,13 @@ use std::sync::Arc;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
+
+async fn api_not_found() -> (StatusCode, Json<serde_json::Value>) {
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({ "error": "ENDPOINT_NOT_FOUND" })),
+    )
+}
 
 #[tokio::main]
 async fn main() {
@@ -102,6 +110,10 @@ async fn main() {
             "/internal/fd/epoch-propose",
             post(handlers::internal_fd_epoch_propose),
         )
+        .route(
+            "/internal/fd/epoch-commit",
+            post(handlers::internal_fd_epoch_commit),
+        )
         .route("/internal/fd/join", post(handlers::internal_fd_join))
         .route(
             "/internal/fd/join-ack",
@@ -129,6 +141,9 @@ async fn main() {
             "/internal/admin/shutdown",
             post(handlers::internal_admin_shutdown),
         )
+        // Return clean JSON 404 instead of SPA index.html for unknown /api/* or /internal/* routes (#63)
+        .route("/api/*path", any(api_not_found))
+        .route("/internal/*path", any(api_not_found))
         .layer(CorsLayer::permissive())
         .with_state(Arc::clone(&state));
 
