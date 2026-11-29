@@ -21,6 +21,11 @@ interface FlyingPacket {
   duration: number;
 }
 
+function shortHost(rawUrl?: string): string {
+  if (!rawUrl) return "";
+  return rawUrl.replace(/^https?:\/\//, "").replace(/:8080$/, "");
+}
+
 function resolveNodeUrl(rawUrl?: string): string | null {
   if (!rawUrl) return null;
   try {
@@ -119,7 +124,10 @@ function formatEventSummary(e: TelemetryEvent): { actor: string; detail: string 
     case "DEMO_SESSION_RESET":
       return { actor: `L5→ALL`, detail: `Reset phiên ${e.run_id} (mode=${d.fault_mode ?? "?"}, cs=${d.cs_mode ?? "AUTO"})` };
     case "NODE_STARTED":
-      return { actor: `N${e.node_id}`, detail: `Khởi động tại ${d.bind_addr ?? ""} (mode=${d.fault_mode ?? "?"})` };
+      return {
+        actor: `N${e.node_id}`,
+        detail: `Khởi động${d.node_label ? ` '${d.node_label}'` : ""} tại ${d.bind_addr ?? ""} (mode=${d.fault_mode ?? "?"})`
+      };
     case "HEARTBEAT":
       return { actor: `N${e.node_id}💓ALL`, detail: `Heartbeat FD (1s) • active=[${Array.isArray(d.active_members) ? d.active_members.join(",") : ""}]` };
     default:
@@ -697,10 +705,13 @@ export default function App() {
                   {[1, 2, 3, 4].map((i) => {
                     const obs = snapshot?.nodes.find((n) => n.node_id === i);
                     const c = conn?.nodes.find((n) => n.node_id === i);
+                    const registered = Boolean(c?.url);
                     const alive = Boolean(c?.monitor_reachable && c?.active_fault !== "DEAD");
-                    const st = !alive ? "DEAD" : obs?.state ?? "RELEASED";
-                    const stroke = !alive ? "#dc2626" : st === "HELD" ? "#16a34a" : st === "WANTED" ? "#d97706" : "#64748b";
-                    const fill = !alive
+                    const st = !registered ? "WAIT_JOIN" : !alive ? "DEAD" : obs?.state ?? "RELEASED";
+                    const stroke = !registered ? "#94a3b8" : !alive ? "#dc2626" : st === "HELD" ? "#16a34a" : st === "WANTED" ? "#d97706" : "#64748b";
+                    const fill = !registered
+                      ? light ? "#f8fafc" : "#0f172a"
+                      : !alive
                       ? light ? "#fee2e2" : "#450a0a"
                       : st === "HELD"
                       ? light ? "#dcfce7" : "#14532d"
@@ -708,25 +719,32 @@ export default function App() {
                       ? light ? "#fef3c7" : "#451a03"
                       : light ? "#ffffff" : "#1e293b";
                     const pos = NODE_POS[i];
+                    const lbl = c?.node_label || monitorInfo?.node_labels?.[String(i)] || "";
+                    const ipOnly = shortHost(c?.url);
+                    const idCaption = lbl ? (lbl.length > 10 ? lbl.slice(0, 10) + "…" : lbl) : ipOnly;
                     return (
-                      <g key={i} style={{ cursor: "pointer" }} onClick={() => { const u = resolveNodeUrl(c?.url); if (u) window.open(u, "_blank"); }}>
+                      <g key={i} style={{ cursor: registered ? "pointer" : "default" }} onClick={() => { const u = resolveNodeUrl(c?.url); if (u) window.open(u, "_blank"); }}>
                         {alive && st === "WANTED" && (
                           <circle cx={pos.x} cy={pos.y} r={NODE_RADIUS + 5} fill="none" stroke="#f59e0b" strokeWidth="1.8" strokeDasharray="6 4" className="halo-wanted" />
                         )}
                         {alive && st === "HELD" && (
                           <circle cx={pos.x} cy={pos.y} r={NODE_RADIUS + 2} fill="none" stroke="#22c55e" className="halo-held-ripple" />
                         )}
-                        <circle cx={pos.x} cy={pos.y} r={NODE_RADIUS} fill={fill} stroke={stroke} strokeWidth="2.4" />
+                        <circle cx={pos.x} cy={pos.y} r={NODE_RADIUS} fill={fill} stroke={stroke} strokeWidth="2.4" strokeDasharray={!registered ? "4 3" : undefined} />
                         <text x={pos.x} y={pos.y - 1} fill={light ? "#0f172a" : "#f8fafc"} fontSize="11.5" fontWeight="800" textAnchor="middle">N{i}</text>
                         <text x={pos.x} y={pos.y + 10} fill={light ? "#334155" : "#cbd5e1"} fontSize="7.3" fontWeight="700" textAnchor="middle">
-                          {!alive ? "DEAD" : st === "HELD" ? "HELD" : st === "WANTED" ? "WAIT" : `C:${obs?.clock ?? 0}`}
+                          {!registered ? "CHỜ" : !alive ? "OFF" : st === "HELD" ? "HELD" : st === "WANTED" ? "WAIT" : `C:${obs?.clock ?? 0}`}
                         </text>
-                        {alive && (st === "WANTED" || st === "HELD") && obs?.request_ts != null && (
+                        {alive && (st === "WANTED" || st === "HELD") && obs?.request_ts != null ? (
                           <>
                             <rect x={pos.x - 19} y={pos.y + NODE_RADIUS + 3} width="38" height="12" rx="6" fill={st === "HELD" ? "#16a34a" : "#d97706"} />
                             <text x={pos.x} y={pos.y + NODE_RADIUS + 11.5} fill="#fff" fontSize="7.5" fontWeight="800" textAnchor="middle">({obs.request_ts},{i})</text>
                           </>
-                        )}
+                        ) : registered && idCaption ? (
+                          <text x={pos.x} y={pos.y + NODE_RADIUS + 11} fill={light ? "#475569" : "#94a3b8"} fontSize="7.4" fontWeight="700" textAnchor="middle">
+                            {idCaption}
+                          </text>
+                        ) : null}
                       </g>
                     );
                   })}
@@ -756,21 +774,29 @@ export default function App() {
                 <span className="mono" style={{ fontSize: 10, color: "var(--muted)" }}>Epoch / Clock / Fault</span>
               </div>
               <table>
-                <thead><tr><th>ID</th><th>Ep</th><th>Clk</th><th>TS</th><th>State</th><th>Fault</th></tr></thead>
+                <thead><tr><th>Định danh / IP</th><th>Ep</th><th>Clk</th><th>TS</th><th>State</th><th>Fault</th></tr></thead>
                 <tbody>
                   {[1, 2, 3, 4].map((i) => {
                     const n = snapshot?.nodes.find((x) => x.node_id === i);
                     const c = conn?.nodes.find((x) => x.node_id === i);
+                    const registered = Boolean(c?.url);
+                    const lbl = c?.node_label || monitorInfo?.node_labels?.[String(i)] || "";
+                    const ipText = shortHost(c?.url);
                     const fault = c?.active_fault ?? "NONE";
-                    const st = fault === "DEAD" || !c?.monitor_reachable ? "DEAD" : n?.state ?? "RELEASED";
+                    const st = !registered ? "CHỜ" : fault === "DEAD" || !c?.monitor_reachable ? "OFF" : n?.state ?? "RELEASED";
                     return (
-                      <tr key={i} className="mono" style={{ cursor: "pointer" }} onClick={() => { const u = resolveNodeUrl(c?.url); if (u) window.open(u, "_blank"); }}>
-                        <td><b>N{i}</b></td>
-                        <td>{c?.epoch ?? n?.epoch ?? 1}</td>
-                        <td><b>{n?.clock ?? 0}</b></td>
+                      <tr key={i} className="mono" style={{ cursor: registered ? "pointer" : "default" }} onClick={() => { const u = resolveNodeUrl(c?.url); if (u) window.open(u, "_blank"); }}>
+                        <td>
+                          <b>N{i}</b>{" "}
+                          <span style={{ fontSize: 9.5, color: "var(--muted)" }}>
+                            {registered ? `${lbl ? `${lbl} · ` : ""}${ipText}` : "chưa kết nối"}
+                          </span>
+                        </td>
+                        <td>{registered ? (c?.epoch ?? n?.epoch ?? 1) : "—"}</td>
+                        <td><b>{registered ? (n?.clock ?? 0) : "—"}</b></td>
                         <td>{n?.request_ts ?? "—"}</td>
-                        <td><span className={`pill ${st === "HELD" ? "pill-held" : st === "WANTED" ? "pill-wanted" : st === "DEAD" ? "pill-sold" : ""}`}>{st}</span></td>
-                        <td style={{ color: fault === "NONE" ? "var(--muted)" : "var(--sold)", fontWeight: fault === "NONE" ? 400 : 700 }}>{fault}</td>
+                        <td><span className={`pill ${st === "HELD" ? "pill-held" : st === "WANTED" ? "pill-wanted" : st === "OFF" ? "pill-sold" : ""}`}>{st}</span></td>
+                        <td style={{ color: fault === "NONE" ? "var(--muted)" : "var(--sold)", fontWeight: fault === "NONE" ? 400 : 700 }}>{registered ? fault : "—"}</td>
                       </tr>
                     );
                   })}
@@ -794,21 +820,35 @@ export default function App() {
                 </div>
               </div>
               <table>
-                <thead><tr><th>Node</th><th>Health</th><th>RTT</th><th>Ep</th><th>Storage</th></tr></thead>
+                <thead><tr><th>Node (Định danh)</th><th>Health</th><th>RTT</th><th>Storage</th></tr></thead>
                 <tbody className="mono">
-                  {(conn?.nodes ?? []).map((n) => (
-                    <tr key={n.node_id}>
-                      <td><b>N{n.node_id}</b></td>
-                      <td>
-                        <span className={`pill ${n.monitor_reachable && n.active_fault !== "DEAD" ? "pill-held" : !n.url ? "" : "pill-sold"}`}>
-                          {n.monitor_reachable ? (n.active_fault === "NONE" ? "ALIVE" : n.active_fault) : !n.url ? "CHỜ" : "DOWN"}
-                        </span>
-                      </td>
-                      <td>{n.rtt_ms != null ? `${n.rtt_ms}ms` : "—"}</td>
-                      <td>{n.epoch ?? "—"}</td>
-                      <td style={{ color: n.storage_reachable ? "var(--held)" : "var(--sold)", fontWeight: 700 }}>{n.storage_reachable ? ":8090 OK" : "ERR"}</td>
-                    </tr>
-                  ))}
+                  {(conn?.nodes ?? []).map((n) => {
+                    const lbl = n.node_label || monitorInfo?.node_labels?.[String(n.node_id)] || "";
+                    const ipText = shortHost(n.url);
+                    const fwHint =
+                      n.url && !n.monitor_reachable
+                        ? `Máy ${ipText} đã đăng ký nhưng Monitor không ping được cổng 8080 — kiểm tra Windows Firewall cổng 8080 trên máy đó!`
+                        : n.url || "Chưa có laptop đăng ký slot này";
+                    return (
+                      <tr key={n.node_id} title={fwHint}>
+                        <td>
+                          <b>N{n.node_id}</b>{" "}
+                          <span style={{ fontSize: 9, color: "var(--muted)" }}>
+                            {n.url ? (lbl ? `${lbl} (${ipText})` : ipText) : "—"}
+                          </span>
+                        </td>
+                        <td>
+                          <span className={`pill ${n.monitor_reachable && n.active_fault !== "DEAD" ? "pill-held" : !n.url ? "" : "pill-sold"}`}>
+                            {n.monitor_reachable ? (n.active_fault === "NONE" ? "ALIVE" : n.active_fault) : !n.url ? "CHỜ" : "FW/OFF"}
+                          </span>
+                        </td>
+                        <td>{n.rtt_ms != null ? `${n.rtt_ms}ms` : "—"}</td>
+                        <td style={{ color: !n.url ? "var(--muted)" : n.storage_reachable ? "var(--held)" : "var(--sold)", fontWeight: 700 }}>
+                          {!n.url ? "—" : n.storage_reachable ? ":8090 OK" : "ERR"}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
 

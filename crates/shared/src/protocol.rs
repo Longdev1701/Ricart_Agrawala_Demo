@@ -335,7 +335,11 @@ pub struct ClusterConnectRequest {
     pub node_id: NodeId,
     pub monitor_url: String,
     #[serde(default)]
+    pub node_label: Option<String>,
+    #[serde(default)]
     pub advertise_host: Option<String>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 /// Sent by a Booking Node to Laptop 5 Monitor (`POST /internal/cluster/register`).
@@ -344,7 +348,11 @@ pub struct ClusterRegisterRequest {
     pub node_id: NodeId,
     pub port: u16,
     #[serde(default)]
+    pub node_label: Option<String>,
+    #[serde(default)]
     pub advertise_host: Option<String>,
+    #[serde(default)]
+    pub force: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -356,6 +364,8 @@ pub struct ClusterRegisterResponse {
     pub cs_hold_ms: u64,
     pub lease_ttl_ms: u64,
     pub registered_url: String,
+    #[serde(default)]
+    pub node_label: String,
     pub peers: std::collections::BTreeMap<NodeId, String>,
 }
 
@@ -379,6 +389,8 @@ pub struct MonitorInfoDto {
     pub lan_urls: Vec<String>,
     pub run_id: String,
     pub registered_nodes: std::collections::BTreeMap<NodeId, String>,
+    #[serde(default)]
+    pub node_labels: std::collections::BTreeMap<NodeId, String>,
 }
 
 #[cfg(test)]

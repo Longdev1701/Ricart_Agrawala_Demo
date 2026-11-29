@@ -83,6 +83,7 @@ async fn main() {
             get(handlers::get_booking_request),
         )
         .route("/api/node/status", get(handlers::node_status))
+        .route("/api/cluster/probe", get(handlers::cluster_probe))
         .route("/api/cluster/connect", post(handlers::cluster_connect))
         .route("/api/node/fault", post(handlers::set_local_fault))
         .route("/api/node/cs/config", post(handlers::set_local_cs_config))

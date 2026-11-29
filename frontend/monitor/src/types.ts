@@ -80,6 +80,7 @@ export interface ConnectivityReportDto {
   ingest_enabled: boolean;
   nodes: {
     node_id: number;
+    node_label?: string;
     url: string;
     monitor_reachable: boolean;
     rtt_ms?: number | null;
@@ -100,4 +101,5 @@ export interface MonitorInfoDto {
   lan_urls: string[];
   run_id: string;
   registered_nodes: Record<string, string>;
+  node_labels?: Record<string, string>;
 }

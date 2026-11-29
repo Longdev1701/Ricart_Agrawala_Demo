@@ -262,6 +262,8 @@ pub struct ResourceStatusDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeHealthDto {
     pub node_id: NodeId,
+    #[serde(default)]
+    pub node_label: String,
     pub run_id: String,
     pub epoch: u64,
     pub fault_mode: FaultMode,
@@ -274,7 +276,11 @@ pub struct NodeHealthDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeStatusDto {
     pub node_id: NodeId,
+    #[serde(default)]
+    pub node_label: String,
     pub bind_addr: String,
+    #[serde(default)]
+    pub registered_url: Option<String>,
     pub monitor_url: String,
     pub cluster_connected: bool,
     pub run_id: String,
@@ -297,6 +303,8 @@ pub struct NodeStatusDto {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeConnectivityDto {
     pub node_id: NodeId,
+    #[serde(default)]
+    pub node_label: String,
     pub url: String,
     pub monitor_reachable: bool,
     pub rtt_ms: Option<u64>,

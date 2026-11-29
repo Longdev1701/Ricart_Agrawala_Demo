@@ -49,16 +49,19 @@ pub fn detect_lan_urls(bind_addr: &str) -> Vec<String> {
 pub async fn cluster_info(State(state): State<Arc<MonitorState>>) -> Json<MonitorInfoDto> {
     let run_id = state.expected_run_id.read().await.clone();
     let registered_nodes = state.peers.read().await.clone();
+    let node_labels = state.peer_labels.read().await.clone();
     Json(MonitorInfoDto {
         bind_addr: state.config.bind_addr.clone(),
         lan_urls: detect_lan_urls(&state.config.bind_addr),
         run_id,
         registered_nodes,
+        node_labels,
     })
 }
 
 /// Called by Laptop 1..4 (`POST /internal/cluster/register`) when the user clicks "Kết nối" on Web UI.
-/// Automatically detects the laptop's real LAN IP from the TCP peer address and syncs all connected Nodes!
+/// Automatically detects the laptop's real LAN IP from the TCP peer address, prevents accidental
+/// overwriting of an active slot owned by another laptop, and syncs all connected Nodes!
 pub async fn register_node(
     State(state): State<Arc<MonitorState>>,
     ConnectInfo(peer_addr): ConnectInfo<SocketAddr>,
@@ -97,10 +100,68 @@ pub async fn register_node(
     };
     let port = if req.port == 0 { 8080 } else { req.port };
     let registered_url = format!("http://{host}:{port}");
+    let label = req
+        .node_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.chars().take(32).collect::<String>())
+        .unwrap_or_else(|| format!("Máy N{}", req.node_id));
 
+    // Guard: if another laptop already holds this node_id AND is currently alive, return 409 Conflict unless force=true
+    if !req.force {
+        let existing_url = state.peers.read().await.get(&req.node_id).cloned();
+        if let Some(old_url) = existing_url {
+            if old_url != registered_url {
+                let old_alive = state
+                    .http
+                    .get(format!("{old_url}/health"))
+                    .timeout(Duration::from_millis(700))
+                    .send()
+                    .await
+                    .map(|r| r.status().is_success())
+                    .unwrap_or(false);
+                if old_alive {
+                    let old_lbl = state
+                        .peer_labels
+                        .read()
+                        .await
+                        .get(&req.node_id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("Node {}", req.node_id));
+                    return (
+                        StatusCode::CONFLICT,
+                        Json(json!({
+                            "error": format!(
+                                "Node {} đã được máy '{}' ({}) sử dụng! Hãy chọn Node trống khác.",
+                                req.node_id, old_lbl, old_url
+                            ),
+                            "code": "SLOT_TAKEN",
+                            "owner_url": old_url,
+                            "owner_label": old_lbl,
+                        })),
+                    )
+                        .into_response();
+                }
+            }
+        }
+    }
+
+    // If this same laptop (same URL) previously held another Node ID, free the old slot automatically
     let peers_snapshot = {
         let mut peers = state.peers.write().await;
+        let mut labels = state.peer_labels.write().await;
+        let stale_ids: Vec<NodeId> = peers
+            .iter()
+            .filter(|(&id, u)| id != req.node_id && **u == registered_url)
+            .map(|(&id, _)| id)
+            .collect();
+        for old_id in stale_ids {
+            peers.remove(&old_id);
+            labels.remove(&old_id);
+        }
         peers.insert(req.node_id, registered_url.clone());
+        labels.insert(req.node_id, label.clone());
         peers.clone()
     };
 
@@ -138,11 +199,14 @@ pub async fn register_node(
         });
     }
 
+    let labels_snapshot = state.peer_labels.read().await.clone();
     state.broadcast_ws(&json!({
         "type": "cluster_updated",
         "node_id": req.node_id,
+        "node_label": label,
         "registered_url": registered_url,
         "peers": peers_snapshot,
+        "node_labels": labels_snapshot,
     }));
 
     (
@@ -155,6 +219,7 @@ pub async fn register_node(
             cs_hold_ms,
             lease_ttl_ms,
             registered_url,
+            node_label: label,
             peers: peers_snapshot,
         }),
     )
@@ -171,14 +236,17 @@ pub async fn check_connectivity(
         .is_ok();
     let ingest_enabled = state.ingest_enabled.load(Ordering::Relaxed);
     let peers_snapshot = state.peers.read().await.clone();
+    let labels_snapshot = state.peer_labels.read().await.clone();
 
     let mut handles = Vec::new();
     for node_id in 1..=4u32 {
+        let saved_label = labels_snapshot.get(&node_id).cloned().unwrap_or_default();
         let Some(url) = peers_snapshot.get(&node_id).cloned() else {
             handles.push(tokio::spawn(async move {
                 (
                     NodeConnectivityDto {
                         node_id,
+                        node_label: String::new(),
                         url: String::new(),
                         monitor_reachable: false,
                         rtt_ms: None,
@@ -209,8 +277,15 @@ pub async fn check_connectivity(
                 Ok(r) if r.status().is_success() => {
                     let rtt = start.elapsed().as_millis() as u64;
                     let health = r.json::<NodeHealthDto>().await.ok();
+                    let label = health
+                        .as_ref()
+                        .map(|h| h.node_label.trim())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                        .unwrap_or(saved_label);
                     let dto = NodeConnectivityDto {
                         node_id,
+                        node_label: label,
                         url: u,
                         monitor_reachable: true,
                         rtt_ms: Some(rtt),
@@ -236,6 +311,7 @@ pub async fn check_connectivity(
                 _ => {
                     let dto = NodeConnectivityDto {
                         node_id,
+                        node_label: saved_label,
                         url: u,
                         monitor_reachable: false,
                         rtt_ms: None,

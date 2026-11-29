@@ -75,7 +75,9 @@ export interface ResourceStatusDto {
 
 export interface NodeStatusDto {
   node_id: number;
+  node_label: string;
   bind_addr: string;
+  registered_url?: string | null;
   monitor_url: string;
   cluster_connected: boolean;
   run_id: string;
@@ -93,4 +95,12 @@ export interface NodeStatusDto {
   peer_health: PeerHealthDto[];
   resources: ResourceStatusDto[];
   local_ra_logs: LocalLogEntry[];
+}
+
+export interface MonitorProbeInfo {
+  bind_addr: string;
+  lan_urls: string[];
+  run_id: string;
+  registered_nodes: Record<string, string>;
+  node_labels?: Record<string, string>;
 }

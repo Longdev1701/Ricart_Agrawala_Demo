@@ -65,6 +65,7 @@ pub async fn health(State(state): State<Arc<AppState>>) -> Json<NodeHealthDto> {
 
     Json(NodeHealthDto {
         node_id: state.node_id(),
+        node_label: state.node_label(),
         run_id,
         epoch,
         fault_mode,
@@ -335,7 +336,9 @@ pub async fn node_status(State(state): State<Arc<AppState>>) -> Json<NodeStatusD
 
     Json(NodeStatusDto {
         node_id: state.node_id(),
+        node_label: state.node_label(),
         bind_addr: state.config.bind_addr.clone(),
+        registered_url: state.registered_url(),
         monitor_url: state.monitor_url(),
         cluster_connected: state.is_cluster_connected(),
         run_id,
@@ -1391,6 +1394,54 @@ async fn apply_peer_map(
     }
 }
 
+#[derive(Deserialize)]
+pub struct ClusterProbeQuery {
+    pub monitor_url: String,
+}
+
+/// Proxies `GET {monitor_url}/api/cluster/info` so the Booking UI can show which Node 1..4 slots
+/// are already taken (and by which laptop/label) before the user clicks Connect!
+pub async fn cluster_probe(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ClusterProbeQuery>,
+) -> impl IntoResponse {
+    if q.monitor_url.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "Thiếu monitor_url" })),
+        )
+            .into_response();
+    }
+    let monitor_url = normalize_monitor_url(&q.monitor_url);
+    let url = format!("{monitor_url}/api/cluster/info");
+    match state
+        .http
+        .get(&url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+    {
+        Ok(r) if r.status().is_success() => match r.json::<serde_json::Value>().await {
+            Ok(v) => (StatusCode::OK, Json(v)).into_response(),
+            Err(e) => (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({ "error": format!("Monitor trả JSON không hợp lệ: {e}") })),
+            )
+                .into_response(),
+        },
+        Ok(r) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("Monitor trả HTTP {}", r.status()) })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({ "error": format!("Không chạm được tới Monitor ({monitor_url}): {e}") })),
+        )
+            .into_response(),
+    }
+}
+
 /// Called by the Booking Web UI (`POST /api/cluster/connect`) so a laptop running `node`
 /// with zero `.env` can select Node 1..4, enter Laptop 5's IP, and join the LAN cluster live!
 pub async fn cluster_connect(
@@ -1414,10 +1465,19 @@ pub async fn cluster_connect(
 
     let monitor_url = normalize_monitor_url(&req.monitor_url);
     let port = parse_listen_port(&state.config.bind_addr);
+    let desired_label = req
+        .node_label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .unwrap_or_else(|| state.node_label());
     let reg_req = ClusterRegisterRequest {
         node_id: req.node_id,
         port,
+        node_label: Some(desired_label.clone()),
         advertise_host: req.advertise_host.filter(|s| !s.trim().is_empty()),
+        force: req.force,
     };
 
     let endpoint = format!("{monitor_url}/internal/cluster/register");
@@ -1444,14 +1504,22 @@ pub async fn cluster_connect(
 
     if !resp.status().is_success() {
         let code = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        return (
-            StatusCode::BAD_GATEWAY,
-            Json(json!({
-                "error": format!("Monitor trả lỗi HTTP {code}: {body}")
-            })),
-        )
-            .into_response();
+        let body_json = resp.json::<serde_json::Value>().await.ok();
+        if code == StatusCode::CONFLICT {
+            return (
+                StatusCode::CONFLICT,
+                Json(body_json.unwrap_or_else(
+                    || json!({ "error": "Node này đã được máy khác chọn!", "code": "SLOT_TAKEN" }),
+                )),
+            )
+                .into_response();
+        }
+        let msg = body_json
+            .as_ref()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()))
+            .map(String::from)
+            .unwrap_or_else(|| format!("Monitor trả lỗi HTTP {code}"));
+        return (StatusCode::BAD_GATEWAY, Json(json!({ "error": msg }))).into_response();
     }
 
     let reg: ClusterRegisterResponse = match resp.json().await {
@@ -1465,8 +1533,16 @@ pub async fn cluster_connect(
         }
     };
 
+    let final_label = if reg.node_label.trim().is_empty() {
+        desired_label
+    } else {
+        reg.node_label.clone()
+    };
+
     // Switch live identity, Monitor URL, Storage Gateway, Telemetry & Peer table
     state.node_id.store(req.node_id, Ordering::SeqCst);
+    *state.node_label.write().expect("node_label lock") = final_label.clone();
+    *state.registered_url.write().expect("registered_url lock") = Some(reg.registered_url.clone());
     *state.monitor_url.write().expect("monitor_url lock") = monitor_url.clone();
     state.storage.set_base_url(monitor_url.clone());
     state.telemetry.set_identity(req.node_id, &monitor_url);
@@ -1494,8 +1570,8 @@ pub async fn cluster_connect(
         0,
         "CONNECTED",
         format!(
-            "Đã kết nối Laptop 5 ({monitor_url}) là Node {} ({}) • Cụm hiện tại: {:?}",
-            req.node_id, reg.registered_url, peer_ids
+            "Đã kết nối Laptop 5 ({monitor_url}) là Node {} '{}' ({}) • Cụm hiện tại: {:?}",
+            req.node_id, final_label, reg.registered_url, peer_ids
         ),
     );
     state.telemetry.emit(
@@ -1509,6 +1585,7 @@ pub async fn cluster_connect(
         None,
         json!({
             "bind_addr": reg.registered_url,
+            "node_label": final_label,
             "fault_mode": reg.fault_mode,
             "dynamic_join": true,
         }),

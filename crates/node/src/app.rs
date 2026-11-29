@@ -44,6 +44,8 @@ pub struct PeerRuntimeState {
 pub struct AppState {
     pub config: NodeConfig,
     pub node_id: AtomicU32,
+    pub node_label: StdRwLock<String>,
+    pub registered_url: StdRwLock<Option<String>>,
     pub monitor_url: StdRwLock<String>,
     pub cluster_connected: AtomicBool,
     pub http: Client,
@@ -121,12 +123,19 @@ impl AppState {
         };
 
         let initial_node_id = config.node_id;
+        let initial_node_label = std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| format!("Máy N{initial_node_id}"));
         let initial_monitor_url = config.monitor_url.clone();
         let initial_connected = config.auto_connected;
 
         Arc::new(Self {
             config,
             node_id: AtomicU32::new(initial_node_id),
+            node_label: StdRwLock::new(initial_node_label),
+            registered_url: StdRwLock::new(None),
             monitor_url: StdRwLock::new(initial_monitor_url),
             cluster_connected: AtomicBool::new(initial_connected),
             http,
@@ -151,6 +160,17 @@ impl AppState {
 
     pub fn node_id(&self) -> NodeId {
         self.node_id.load(Ordering::SeqCst)
+    }
+
+    pub fn node_label(&self) -> String {
+        self.node_label.read().expect("node_label lock").clone()
+    }
+
+    pub fn registered_url(&self) -> Option<String> {
+        self.registered_url
+            .read()
+            .expect("registered_url lock")
+            .clone()
     }
 
     pub fn monitor_url(&self) -> String {
