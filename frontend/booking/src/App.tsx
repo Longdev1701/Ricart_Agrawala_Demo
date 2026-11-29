@@ -1,7 +1,22 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { BookingJobRecord, MonitorProbeInfo, NodeStatusDto, SeatDto, ShowtimeDto } from "./types";
+import type {
+  BookingJobRecord,
+  JobStatus,
+  MonitorProbeInfo,
+  MovieDto,
+  NodeStatusDto,
+  SeatDto,
+  ShowtimeDto
+} from "./types";
 
 const JOB_STORAGE_KEY = "dc_active_request_id";
+const TERMINAL_JOB_STATUSES: JobStatus[] = [
+  "SUCCESS",
+  "SEAT_TAKEN",
+  "FAILED",
+  "PARTITION_BLOCKED",
+  "SYNCING"
+];
 
 function safeUuid(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -21,35 +36,62 @@ function safeUuid(): string {
   });
 }
 
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = 4500,
+  externalSignal?: AbortSignal
+): Promise<Response> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  const onExtAbort = () => ctrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort();
+    else externalSignal.addEventListener("abort", onExtAbort, { once: true });
+  }
+  try {
+    return await fetch(url, { ...init, signal: ctrl.signal });
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExtAbort);
+  }
+}
+
 function fmtVnd(v: number) {
   return v.toLocaleString("vi-VN") + "đ";
 }
 
+function fmtStartTime(iso?: string) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+}
+
 function PosterSvg({ showtimeId }: { showtimeId: number }) {
-  if (showtimeId === 101) {
-    return (
-      <svg width="34" height="42" viewBox="0 0 40 50" style={{ borderRadius: 5, flexShrink: 0 }}>
-        <rect width="40" height="50" fill="#0c4a6e" />
-        <circle cx="20" cy="21" r="9" fill="none" stroke="#bae6fd" strokeWidth="1.6" />
-        <ellipse cx="20" cy="21" rx="15" ry="4" fill="none" stroke="#38bdf8" strokeWidth="1.3" transform="rotate(-18 20 21)" />
-        <text x="20" y="44" fill="#e0f2fe" fontSize="7" fontWeight="800" textAnchor="middle">101</text>
-      </svg>
-    );
-  }
-  if (showtimeId === 102) {
-    return (
-      <svg width="34" height="42" viewBox="0 0 40 50" style={{ borderRadius: 5, flexShrink: 0 }}>
-        <rect width="40" height="50" fill="#4c1d95" />
-        <polygon points="20,8 28,26 20,33 12,26" fill="none" stroke="#ddd6fe" strokeWidth="1.6" />
-        <text x="20" y="44" fill="#ede9fe" fontSize="7" fontWeight="800" textAnchor="middle">102</text>
-      </svg>
-    );
-  }
+  const palette =
+    showtimeId % 3 === 2
+      ? { bg: "#0c4a6e", fg: "#bae6fd", acc: "#38bdf8", txt: "#e0f2fe" }
+      : showtimeId % 3 === 0
+      ? { bg: "#4c1d95", fg: "#ddd6fe", acc: "#a78bfa", txt: "#ede9fe" }
+      : { bg: "#78350f", fg: "#fde68a", acc: "#f59e0b", txt: "#fef3c7" };
   return (
-    <svg width="34" height="42" viewBox="0 0 40 50" style={{ borderRadius: 5, flexShrink: 0 }}>
-      <rect width="40" height="50" fill="#78350f" />
-      <circle cx="20" cy="18" r="8" fill="#fde68a" />
-      <text x="20" y="44" fill="#fef3c7" fontSize="7" fontWeight="800" textAnchor="middle">103</text>
+    <svg width="34" height="42" viewBox="0 0 40 50" style={{ borderRadius: 5, flexShrink: 0 }} aria-hidden="true">
+      <rect width="40" height="50" fill={palette.bg} />
+      <circle cx="20" cy="20" r="8" fill="none" stroke={palette.fg} strokeWidth="1.6" />
+      <ellipse
+        cx="20"
+        cy="20"
+        rx="14"
+        ry="4"
+        fill="none"
+        stroke={palette.acc}
+        strokeWidth="1.2"
+        transform="rotate(-18 20 20)"
+      />
+      <text x="20" y="44" fill={palette.txt} fontSize="7" fontWeight="800" textAnchor="middle">
+        #{showtimeId}
+      </text>
     </svg>
   );
 }
@@ -58,52 +100,78 @@ export default function App() {
   const [light, setLight] = useState(false);
   const [status, setStatus] = useState<NodeStatusDto | null>(null);
   const [apiError, setApiError] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<{ kind: "err" | "ok"; text: string } | null>(null);
+  const [movies, setMovies] = useState<MovieDto[]>([]);
   const [showtimes, setShowtimes] = useState<ShowtimeDto[]>([]);
-  const [selectedShowtimeId, setSelectedShowtimeId] = useState<number>(101);
+  const [selectedShowtimeId, setSelectedShowtimeId] = useState<number | null>(null);
   const [seats, setSeats] = useState<SeatDto[]>([]);
-  const [selectedSeatId, setSelectedSeatId] = useState<number | null>(null);
+  const [selectedSeatIds, setSelectedSeatIds] = useState<number[]>([]);
   const [customerName, setCustomerName] = useState("Guest N1");
-  const [activeJobId, setActiveJobId] = useState<string | null>(() => localStorage.getItem(JOB_STORAGE_KEY));
-  const [job, setJob] = useState<BookingJobRecord | null>(null);
+  const [jobsMap, setJobsMap] = useState<Record<string, BookingJobRecord>>({});
+  const [jobOrder, setJobOrder] = useState<string[]>(() => {
+    const saved = localStorage.getItem(JOB_STORAGE_KEY);
+    return saved ? [saved] : [];
+  });
+  const [focusedJobId, setFocusedJobId] = useState<string | null>(() => localStorage.getItem(JOB_STORAGE_KEY));
+  const [submitBusy, setSubmitBusy] = useState(false);
+
   const [csModalOpen, setCsModalOpen] = useState(false);
   const [draftCsMode, setDraftCsMode] = useState<"AUTO" | "MANUAL_HOLD">("AUTO");
   const [draftHoldSec, setDraftHoldSec] = useState("0");
   const [draftLeaseSec, setDraftLeaseSec] = useState("5");
+
   const [connectModalOpen, setConnectModalOpen] = useState(false);
   const autoPromptedRef = useRef(false);
   const [draftNodeId, setDraftNodeId] = useState<number>(1);
   const [draftNodeLabel, setDraftNodeLabel] = useState<string>(
     () => localStorage.getItem("dc_node_label") || ""
   );
+  // Bug #72: Never hardcode LAN IP 192.168.1.105:8090!
   const [draftMonitorIp, setDraftMonitorIp] = useState<string>(
-    () => localStorage.getItem("dc_monitor_url") || "192.168.1.105:8090"
+    () => localStorage.getItem("dc_monitor_url") || ""
   );
   const [probeInfo, setProbeInfo] = useState<MonitorProbeInfo | null>(null);
+  const [probeError, setProbeError] = useState<string | null>(null);
   const [probeBusy, setProbeBusy] = useState(false);
   const [connectBusy, setConnectBusy] = useState(false);
   const [connectError, setConnectError] = useState<string | null>(null);
 
-  const [, setLastRunId] = useState<string | null>(null);
+  // Refs to avoid StrictMode setState-in-updater (#80), WS/polling races (#81, #83), and preserve retry UUID (#79)
+  const lastRunIdRef = useRef<string | null>(null);
+  const wasConnectedRef = useRef(false);
+  const selectedShowtimeIdRef = useRef<number | null>(null);
+  selectedShowtimeIdRef.current = selectedShowtimeId;
+  const restoredJobSyncedRef = useRef(false);
+  const retryIdempotencyKeysRef = useRef<Map<string, string>>(new Map());
 
   const probeMonitorSlots = useCallback(async (ipRaw: string, autoPickFree = false, ownUrl?: string | null) => {
     const trimmed = ipRaw.trim();
-    if (!trimmed) return;
+    if (!trimmed) {
+      setProbeInfo(null);
+      setProbeError(null);
+      return;
+    }
     setProbeBusy(true);
+    setProbeError(null);
     try {
-      const r = await fetch(`/api/cluster/probe?monitor_url=${encodeURIComponent(trimmed)}`);
+      const r = await fetchWithTimeout(`/api/cluster/probe?monitor_url=${encodeURIComponent(trimmed)}`, {}, 4000);
       if (r.ok) {
         const info: MonitorProbeInfo = await r.json();
         setProbeInfo(info);
+        setProbeError(null);
         if (autoPickFree) {
           const taken = info.registered_nodes || {};
           const freeId = [1, 2, 3, 4].find((id) => !taken[String(id)] || (ownUrl && taken[String(id)] === ownUrl));
           if (freeId) setDraftNodeId(freeId);
         }
       } else {
+        const err = await r.json().catch(() => ({}));
         setProbeInfo(null);
+        setProbeError(err.error || `Monitor trả lỗi HTTP ${r.status}`);
       }
     } catch {
       setProbeInfo(null);
+      setProbeError(`Không chạm được tới Monitor (${trimmed}) — kiểm tra IP hoặc Firewall :8090`);
     } finally {
       setProbeBusy(false);
     }
@@ -113,238 +181,509 @@ export default function App() {
     document.body.classList.toggle("theme-light", light);
   }, [light]);
 
-  const fetchStatus = useCallback(async () => {
-    try {
-      const r = await fetch("/api/node/status");
-      if (!r.ok) throw new Error(`HTTP ${r.status}`);
-      const d: NodeStatusDto = await r.json();
-      setStatus(d);
-      setApiError(null);
-      if (!d.cluster_connected && !autoPromptedRef.current) {
-        autoPromptedRef.current = true;
-        setDraftNodeId(d.node_id || 1);
-        setDraftNodeLabel((prev) => prev || d.node_label || `Máy N${d.node_id || 1}`);
-        setConnectModalOpen(true);
-        const savedIp = localStorage.getItem("dc_monitor_url");
-        if (savedIp) {
-          probeMonitorSlots(savedIp, true, d.registered_url);
-        }
+  // Escape key closes open modals (#89)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setCsModalOpen(false);
+        setConnectModalOpen(false);
       }
-      setCustomerName((prev) => (/^Guest N[1-4]$/.test(prev) ? `Guest N${d.node_id}` : prev));
-      setLastRunId((prev) => {
-        if (prev && prev !== d.run_id) {
-          localStorage.removeItem(JOB_STORAGE_KEY);
-          setActiveJobId(null);
-          setJob(null);
-          setSelectedSeatId(null);
-        }
-        return d.run_id;
-      });
-    } catch (e) {
-      setApiError(`Mất kết nối tới Booking Node API: ${String(e)}`);
-    }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
   }, []);
 
-  const fetchShowtimes = useCallback(async () => {
+  const fetchCatalog = useCallback(async (signal?: AbortSignal) => {
     try {
-      const r = await fetch("/api/showtimes");
-      if (r.ok) {
-        const list: ShowtimeDto[] = await r.json();
+      const [rSt, rMv] = await Promise.all([
+        fetchWithTimeout("/api/showtimes", {}, 4000, signal),
+        fetchWithTimeout("/api/movies", {}, 4000, signal).catch(() => null)
+      ]);
+      if (rSt.ok) {
+        const list: ShowtimeDto[] = await rSt.json();
         setShowtimes(list);
+        if (list.length > 0) {
+          setSelectedShowtimeId((prev) => (prev && list.some((s) => s.id === prev) ? prev : list[0].id));
+        }
+      }
+      if (rMv && rMv.ok) {
+        const mvList: MovieDto[] = await rMv.json();
+        setMovies(mvList);
       }
     } catch {
-      /* handled by status error */
+      /* handled via status apiError */
     }
   }, []);
 
-  const fetchSeats = useCallback(async (stId: number) => {
+  const fetchSeats = useCallback(async (stId: number | null, signal?: AbortSignal) => {
+    if (!stId) return;
     try {
-      const r = await fetch(`/api/showtimes/${stId}/seats`);
-      if (r.ok) {
+      const r = await fetchWithTimeout(`/api/showtimes/${stId}/seats`, {}, 4000, signal);
+      if (r.ok && selectedShowtimeIdRef.current === stId) {
         const list: SeatDto[] = await r.json();
         setSeats(list);
       }
     } catch {
-      /* ignore transient */
+      /* ignore aborted or transient */
     }
   }, []);
 
-  useEffect(() => {
-    fetchStatus();
-    fetchShowtimes();
-    const t = setInterval(fetchStatus, 800);
-    return () => clearInterval(t);
-  }, [fetchStatus, fetchShowtimes]);
-
-  useEffect(() => {
-    fetchSeats(selectedShowtimeId);
-    const t = setInterval(() => fetchSeats(selectedShowtimeId), 2000);
-    return () => clearInterval(t);
-  }, [selectedShowtimeId, fetchSeats]);
-
-  // Poll active booking job every 150ms until terminal state (SUCCESS / SEAT_TAKEN / FAILED)
-  useEffect(() => {
-    if (!activeJobId) return;
-    let alive = true;
-    let timer: ReturnType<typeof setInterval> | null = null;
-    const poll = async () => {
+  const fetchStatus = useCallback(
+    async (signal?: AbortSignal) => {
       try {
-        const r = await fetch(`/api/booking-requests/${activeJobId}`);
-        if (r.status === 404) {
+        const r = await fetchWithTimeout("/api/node/status", {}, 3500, signal);
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        const d: NodeStatusDto = await r.json();
+        setStatus(d);
+        setApiError(null);
+
+        if (!d.cluster_connected && !autoPromptedRef.current) {
+          autoPromptedRef.current = true;
+          setDraftNodeId(d.node_id || 1);
+          setDraftNodeLabel((prev) => prev || d.node_label || `Máy N${d.node_id || 1}`);
+          setConnectModalOpen(true);
+          const savedIp = localStorage.getItem("dc_monitor_url");
+          if (savedIp) {
+            probeMonitorSlots(savedIp, true, d.registered_url);
+          }
+        }
+
+        // Bug #73: Retry fetching catalog & seats when cluster_connected transitions false -> true!
+        if (d.cluster_connected && !wasConnectedRef.current) {
+          wasConnectedRef.current = true;
+          fetchCatalog();
+          fetchSeats(selectedShowtimeIdRef.current);
+        } else if (!d.cluster_connected) {
+          wasConnectedRef.current = false;
+        }
+
+        setCustomerName((prev) => (/^Guest N[1-4]$/.test(prev) ? `Guest N${d.node_id}` : prev));
+
+        // Bug #80: Use lastRunIdRef instead of calling setState inside state updater!
+        if (lastRunIdRef.current && lastRunIdRef.current !== d.run_id) {
           localStorage.removeItem(JOB_STORAGE_KEY);
-          if (alive) {
-            setActiveJobId(null);
-            setJob(null);
-          }
-          if (timer) clearInterval(timer);
-          return;
+          retryIdempotencyKeysRef.current.clear();
+          setJobsMap({});
+          setJobOrder([]);
+          setFocusedJobId(null);
+          setSelectedSeatIds([]);
+          fetchCatalog();
+          fetchSeats(selectedShowtimeIdRef.current);
         }
-        if (r.ok) {
-          const rec: BookingJobRecord = await r.json();
-          if (alive) {
-            setJob(rec);
-            if (["SUCCESS", "SEAT_TAKEN", "FAILED", "PARTITION_BLOCKED"].includes(rec.status)) {
-              fetchSeats(selectedShowtimeId);
-              fetchStatus();
-              localStorage.removeItem(JOB_STORAGE_KEY);
-              if (timer) clearInterval(timer);
-            }
-          }
+        lastRunIdRef.current = d.run_id;
+      } catch (e) {
+        if ((e as Error)?.name !== "AbortError") {
+          setApiError(`Mất kết nối tới Booking Node API: ${String(e)}`);
         }
-      } catch {
-        /* preserve job id on UI disconnect */
       }
+    },
+    [fetchCatalog, fetchSeats, probeMonitorSlots]
+  );
+
+  // Sequential status polling (450ms per spec, zero overlap #83)
+  useEffect(() => {
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const ctrl = new AbortController();
+    fetchCatalog(ctrl.signal);
+    const loop = async () => {
+      if (!alive) return;
+      await fetchStatus(ctrl.signal);
+      if (alive) timer = setTimeout(loop, 450);
     };
-    poll();
-    timer = setInterval(poll, 150);
+    loop();
     return () => {
       alive = false;
-      if (timer) clearInterval(timer);
+      ctrl.abort();
+      if (timer) clearTimeout(timer);
     };
-  }, [activeJobId, fetchSeats, fetchStatus, selectedShowtimeId]);
+  }, [fetchStatus, fetchCatalog]);
+
+  // Sequential seat polling with AbortController on showtime change (#83)
+  useEffect(() => {
+    if (!selectedShowtimeId) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const ctrl = new AbortController();
+    const loop = async () => {
+      if (!alive) return;
+      await fetchSeats(selectedShowtimeId, ctrl.signal);
+      if (alive) timer = setTimeout(loop, 2000);
+    };
+    loop();
+    return () => {
+      alive = false;
+      ctrl.abort();
+      if (timer) clearTimeout(timer);
+    };
+  }, [selectedShowtimeId, fetchSeats]);
+
+  // Poll ALL non-terminal booking jobs sequentially (includes SYNCING as terminal #82, no selectedShowtimeId dep #81)
+  const pendingJobIds = useMemo(
+    () =>
+      jobOrder.filter((id) => {
+        const j = jobsMap[id];
+        return !j || !TERMINAL_JOB_STATUSES.includes(j.status);
+      }),
+    [jobOrder, jobsMap]
+  );
+
+  useEffect(() => {
+    if (pendingJobIds.length === 0) return;
+    let alive = true;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const ctrl = new AbortController();
+
+    const pollAll = async () => {
+      let anyTerminal = false;
+      const updates: Record<string, BookingJobRecord> = {};
+      const notFound: string[] = [];
+      await Promise.all(
+        pendingJobIds.map(async (id) => {
+          try {
+            const r = await fetchWithTimeout(`/api/booking-requests/${id}`, {}, 3000, ctrl.signal);
+            if (r.status === 404) {
+              notFound.push(id);
+              return;
+            }
+            if (r.ok) {
+              const rec: BookingJobRecord = await r.json();
+              updates[id] = rec;
+              if (TERMINAL_JOB_STATUSES.includes(rec.status)) {
+                anyTerminal = true;
+              } else if (!restoredJobSyncedRef.current) {
+                // Bug #87: Sync showtime after F5 restore of a pending job!
+                restoredJobSyncedRef.current = true;
+                setSelectedShowtimeId(rec.resource.showtime_id);
+              }
+            }
+          } catch {
+            /* preserve on transient UI disconnect */
+          }
+        })
+      );
+      if (!alive) return;
+      if (Object.keys(updates).length > 0 || notFound.length > 0) {
+        setJobsMap((prev) => {
+          const next = { ...prev, ...updates };
+          for (const nf of notFound) delete next[nf];
+          return next;
+        });
+        if (notFound.length > 0) {
+          setJobOrder((prev) => prev.filter((id) => !notFound.includes(id)));
+          const saved = localStorage.getItem(JOB_STORAGE_KEY);
+          if (saved && notFound.includes(saved)) {
+            localStorage.removeItem(JOB_STORAGE_KEY);
+          }
+        }
+      }
+      if (anyTerminal) {
+        fetchSeats(selectedShowtimeIdRef.current);
+        fetchStatus();
+      }
+      if (alive) timer = setTimeout(pollAll, 200);
+    };
+
+    pollAll();
+    return () => {
+      alive = false;
+      ctrl.abort();
+      if (timer) clearTimeout(timer);
+    };
+  }, [pendingJobIds, fetchSeats, fetchStatus]);
 
   const activeShowtime = useMemo(
-    () => showtimes.find((s) => s.id === selectedShowtimeId) ?? showtimes[0],
+    () => showtimes.find((s) => s.id === selectedShowtimeId) ?? showtimes[0] ?? null,
     [showtimes, selectedShowtimeId]
   );
 
-  const selectedSeat = useMemo(
-    () => seats.find((s) => s.seat_id === selectedSeatId) ?? null,
-    [seats, selectedSeatId]
+  const movieById = useMemo(() => {
+    const m = new Map<number, MovieDto>();
+    for (const mv of movies) m.set(mv.id, mv);
+    return m;
+  }, [movies]);
+
+  const seatLabelById = useMemo(() => {
+    const m = new Map<number, string>();
+    for (const s of seats) m.set(s.seat_id, s.label);
+    return m;
+  }, [seats]);
+
+  // Dynamic seat rows & column count from DB data (#73)
+  const { seatRows, maxSeatCols } = useMemo(() => {
+    const rowMap = new Map<string, SeatDto[]>();
+    for (const s of seats) {
+      const letter = s.label.replace(/[0-9]+$/, "") || "A";
+      const arr = rowMap.get(letter) ?? [];
+      arr.push(s);
+      rowMap.set(letter, arr);
+    }
+    const sortedLetters = Array.from(rowMap.keys()).sort();
+    let maxCols = 8;
+    const rows = sortedLetters.map((letter) => {
+      const list = (rowMap.get(letter) ?? []).sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }));
+      if (list.length > maxCols) maxCols = list.length;
+      return { letter, list };
+    });
+    return { seatRows: rows, maxSeatCols: maxCols };
+  }, [seats]);
+
+  // Remove seats that became SOLD from current selection automatically
+  useEffect(() => {
+    setSelectedSeatIds((prev) =>
+      prev.filter((id) => {
+        const s = seats.find((x) => x.seat_id === id);
+        return s && s.status !== "SOLD";
+      })
+    );
+  }, [seats]);
+
+  const selectedSeats = useMemo(
+    () => seats.filter((s) => selectedSeatIds.includes(s.seat_id)),
+    [seats, selectedSeatIds]
   );
 
-  const isPending = Boolean(
+  const job = useMemo(
+    () => (focusedJobId ? jobsMap[focusedJobId] ?? null : jobOrder[0] ? jobsMap[jobOrder[0]] ?? null : null),
+    [focusedJobId, jobsMap, jobOrder]
+  );
+
+  const focusedPending = Boolean(
     job && ["QUEUED", "WAITING", "BLOCKED", "PROCESSING"].includes(job.status)
   );
+  // Bug #85: Only show Commit & Thoát CS when a resource is ACTUALLY HELD and demo_fault_controls is enabled!
   const isHeldNow = Boolean(
-    status?.resources.some((r) => r.state === "HELD") || job?.status === "PROCESSING"
+    status?.demo_fault_controls &&
+      status?.fault_mode !== "RA_OFF" &&
+      status?.resources.some((r) => r.state === "HELD")
   );
 
+  // Bug #87: Guard booking button when not connected / not synced / DEAD / minority partition
+  const bookingBlockReason = useMemo(() => {
+    if (!status) return "Đang kết nối Booking Node...";
+    if (!status.cluster_connected) return "Chưa kết nối cụm LAN Monitor";
+    if (status.active_fault === "DEAD") return "Node đang ở trạng thái DEAD";
+    if (status.fault_mode !== "RA_OFF" && !status.is_synced) return "Đang đồng bộ Dynamic Re-join (is_synced=false)";
+    if (status.fault_mode === "STRICT_RA" && status.active_members.length < 4) {
+      return `STRICT_RA cần đủ 4/4 Node (hiện có ${status.active_members.length}/4)`;
+    }
+    if (status.fault_mode === "FD_LEASE" && status.active_members.length < 3) {
+      return "Nhánh thiểu số (< 3/4) — bị khóa PARTITION_BLOCKED";
+    }
+    return null;
+  }, [status]);
+
   async function submitBooking() {
-    if (!selectedSeat || !status) return;
-    const clientRequestId = safeUuid();
-    // Immediately reset UI progress to 0 / expected so every booking visibly runs 0 -> N/N!
-    setJob({
-      request_id: clientRequestId,
-      resource: { showtime_id: selectedShowtimeId, seat_id: selectedSeat.seat_id },
-      customer_name: customerName.trim() || `Guest N${status.node_id}`,
-      status: "WAITING",
-      epoch: status.epoch,
-      request_ts: null,
-      replies_received: 0,
-      replies_expected: status.replies_expected,
-      received_peers: [],
-      pending_peers: status.active_members.filter((id) => id !== status.node_id)
+    if (selectedSeats.length === 0 || !status || !selectedShowtimeId || bookingBlockReason || submitBusy) return;
+    setSubmitBusy(true);
+    setActionNotice(null);
+    const toBook = [...selectedSeats];
+    const cust = customerName.trim() || status.node_label || `Guest N${status.node_id}`;
+    const isRaOff = status.fault_mode === "RA_OFF";
+    setSelectedSeatIds([]);
+
+    const optimistic: Record<string, BookingJobRecord> = {};
+    const newIds: string[] = [];
+    const pairs = toBook.map((seat) => {
+      // Bug #79: Keep stable idempotency client_request_id for retries of same (showtime, seat, customer)
+      const idemKey = `${selectedShowtimeId}:${seat.seat_id}:${cust}`;
+      let cid = retryIdempotencyKeysRef.current.get(idemKey);
+      if (!cid) {
+        cid = safeUuid();
+        retryIdempotencyKeysRef.current.set(idemKey, cid);
+      }
+      newIds.push(cid);
+      optimistic[cid] = {
+        request_id: cid,
+        resource: { showtime_id: selectedShowtimeId, seat_id: seat.seat_id },
+        customer_name: cust,
+        status: isRaOff ? "PROCESSING" : "QUEUED",
+        epoch: status.epoch,
+        request_ts: null,
+        replies_received: 0,
+        replies_expected: isRaOff ? 0 : status.replies_expected,
+        received_peers: [],
+        pending_peers: isRaOff ? [] : status.active_members.filter((id) => id !== status.node_id)
+      };
+      return { seat, cid, idemKey };
     });
-    const res = await fetch("/api/bookings", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        showtime_id: selectedShowtimeId,
-        seat_id: selectedSeat.seat_id,
-        customer_name: customerName.trim() || `Guest N${status.node_id}`,
-        client_request_id: clientRequestId
-      })
+
+    setJobsMap((prev) => ({ ...prev, ...optimistic }));
+    setJobOrder((prev) => {
+      const dedup = prev.filter((id) => !newIds.includes(id));
+      return [...newIds.reverse(), ...dedup].slice(0, 20);
     });
-    if (res.ok) {
-      const data = await res.json();
-      localStorage.setItem(JOB_STORAGE_KEY, data.request_id);
-      setActiveJobId(data.request_id);
-    } else {
-      setJob(null);
-      const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-      alert(`Không thể tạo yêu cầu đặt vé: ${err.error || res.status}`);
+    setFocusedJobId(pairs[0].cid);
+
+    const errors: string[] = [];
+    try {
+      await Promise.all(
+        pairs.map(async ({ seat, cid, idemKey }) => {
+          try {
+            const res = await fetchWithTimeout(
+              "/api/bookings",
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  showtime_id: selectedShowtimeId,
+                  seat_id: seat.seat_id,
+                  customer_name: cust,
+                  client_request_id: cid
+                })
+              },
+              6000
+            );
+            if (res.ok) {
+              const data = await res.json();
+              localStorage.setItem(JOB_STORAGE_KEY, data.request_id);
+              retryIdempotencyKeysRef.current.delete(idemKey);
+            } else {
+              const err = await res.json().catch(() => ({ error: `HTTP_${res.status}` }));
+              const code = err.error || `HTTP_${res.status}`;
+              const failStatus: JobStatus =
+                code === "PARTITION_BLOCKED_MINORITY"
+                  ? "PARTITION_BLOCKED"
+                  : code === "NODE_SYNCING_REJOIN"
+                  ? "SYNCING"
+                  : "FAILED";
+              errors.push(`${seat.label}: ${code}`);
+              setJobsMap((prev) => ({
+                ...prev,
+                [cid]: { ...prev[cid], status: failStatus, error_code: code }
+              }));
+            }
+          } catch (e) {
+            const msg = (e as Error)?.name === "AbortError" ? "REQUEST_TIMEOUT" : "NETWORK_ERROR";
+            errors.push(`${seat.label}: ${msg}`);
+            setJobsMap((prev) => ({
+              ...prev,
+              [cid]: { ...prev[cid], status: "FAILED", error_code: msg }
+            }));
+          }
+        })
+      );
+      if (errors.length > 0) {
+        setActionNotice({ kind: "err", text: `Lỗi gửi yêu cầu: ${errors.join(" • ")}` });
+      }
+    } finally {
+      setSubmitBusy(false);
     }
   }
 
   async function triggerFault(fault: string, triggerRejoin = false) {
     if (!status) return;
+    setActionNotice(null);
+    // Bug #73: Partition isolates THIS node from all other peers so clicking Partition on N1 isolates N1!
     const blockedPeers =
-      fault === "PARTITION"
-        ? status.node_id <= 3
-          ? [4]
-          : [1, 2, 3]
-        : [];
-    const res = await fetch("/api/node/fault", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        fault,
-        delay_ms: fault === "LAG_TIMEOUT" ? 2500 : 0,
-        drop_rate: fault === "LAG_TIMEOUT" ? 0.3 : 0,
-        blocked_peers: blockedPeers,
-        trigger_rejoin: triggerRejoin
-      })
-    });
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-      alert(`Cảnh báo: ${err.error}`);
+      fault === "PARTITION" ? [1, 2, 3, 4].filter((id) => id !== status.node_id) : [];
+    try {
+      const res = await fetchWithTimeout(
+        "/api/node/fault",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            fault,
+            delay_ms: fault === "LAG_TIMEOUT" ? 2500 : 0,
+            drop_rate: fault === "PACKET_LOSS" ? 0.5 : fault === "LAG_TIMEOUT" ? 0.3 : 0,
+            blocked_peers: blockedPeers,
+            trigger_rejoin: triggerRejoin
+          })
+        },
+        5000
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        setActionNotice({ kind: "err", text: `Không thể đổi sự cố: ${err.error}` });
+      } else {
+        setActionNotice({
+          kind: "ok",
+          text:
+            fault === "NONE"
+              ? triggerRejoin
+                ? "Đã tắt sự cố và kích hoạt Dynamic Re-join"
+                : "Đã khôi phục trạng thái bình thường"
+              : `Đã bật sự cố ${fault}`
+        });
+      }
+      fetchStatus();
+    } catch (e) {
+      setActionNotice({ kind: "err", text: `Lỗi mạng khi tiêm sự cố: ${String(e)}` });
     }
-    fetchStatus();
   }
 
   async function releaseCs() {
-    await fetch("/api/node/cs/release", { method: "POST" });
-    fetchStatus();
+    setActionNotice(null);
+    try {
+      const res = await fetchWithTimeout("/api/node/cs/release", { method: "POST" }, 4000);
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        setActionNotice({ kind: "err", text: `Không xả được CS: ${err.error}` });
+      }
+      fetchStatus();
+    } catch (e) {
+      setActionNotice({ kind: "err", text: `Lỗi mạng khi xả CS: ${String(e)}` });
+    }
   }
 
   async function saveCsConfig() {
-    const holdMs = Math.max(0, Math.round((parseFloat(draftHoldSec) || 0) * 1000));
-    const leaseMs = Math.max(2000, Math.round((parseFloat(draftLeaseSec) || 5) * 1000));
-    await fetch("/api/node/cs/config", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        target_node_id: status?.node_id ?? null,
-        cs_mode: draftCsMode,
-        cs_hold_ms: holdMs,
-        lease_ttl_ms: leaseMs,
-        release_held: false
-      })
-    });
-    setCsModalOpen(false);
-    fetchStatus();
+    setActionNotice(null);
+    const holdSec = Math.min(60, Math.max(0, parseFloat(draftHoldSec) || 0));
+    const leaseSec = Math.min(60, Math.max(0.5, parseFloat(draftLeaseSec) || 5));
+    const holdMs = Math.round(holdSec * 1000);
+    const leaseMs = Math.round(leaseSec * 1000);
+    try {
+      const res = await fetchWithTimeout(
+        "/api/node/cs/config",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            target_node_id: status?.node_id ?? null,
+            cs_mode: draftCsMode,
+            cs_hold_ms: holdMs,
+            lease_ttl_ms: leaseMs,
+            release_held: false
+          })
+        },
+        4000
+      );
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+        setActionNotice({ kind: "err", text: `Lỗi lưu cấu hình CS: ${err.error}` });
+        return;
+      }
+      setCsModalOpen(false);
+      fetchStatus();
+    } catch (e) {
+      setActionNotice({ kind: "err", text: `Lỗi mạng khi lưu cấu hình CS: ${String(e)}` });
+    }
   }
 
   async function submitClusterConnect(force = false) {
     if (!draftMonitorIp.trim()) {
-      setConnectError("Vui lòng nhập IP của Laptop 5 (Monitor), ví dụ: 192.168.1.105:8090");
+      setConnectError("Vui lòng nhập IP của Laptop 5 (Monitor), ví dụ: 192.168.1.170:8090");
       return;
     }
     setConnectBusy(true);
     setConnectError(null);
     try {
       const labelToSend = draftNodeLabel.trim() || status?.node_label || `Máy N${draftNodeId}`;
-      const res = await fetch("/api/cluster/connect", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          node_id: draftNodeId,
-          monitor_url: draftMonitorIp.trim(),
-          node_label: labelToSend,
-          force
-        })
-      });
+      const res = await fetchWithTimeout(
+        "/api/cluster/connect",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            node_id: draftNodeId,
+            monitor_url: draftMonitorIp.trim(),
+            node_label: labelToSend,
+            force
+          })
+        },
+        6000
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         setConnectError(data.error || `Không kết nối được (HTTP ${res.status})`);
@@ -356,8 +695,8 @@ export default function App() {
       setCustomerName(labelToSend);
       setConnectModalOpen(false);
       await fetchStatus();
-      await fetchShowtimes();
-      await fetchSeats(selectedShowtimeId);
+      await fetchCatalog();
+      await fetchSeats(selectedShowtimeIdRef.current);
     } catch (e) {
       setConnectError(`Lỗi mạng khi kết nối tới Monitor: ${String(e)}`);
     } finally {
@@ -365,8 +704,77 @@ export default function App() {
     }
   }
 
-  const rows = ["A", "B", "C", "D", "E"];
   const otherPeers = [1, 2, 3, 4].filter((p) => p !== (status?.node_id ?? 1));
+
+  // Bug #86: Match focused resource (or first non-RELEASED) for complete LocalNodePanel inspection
+  const footerResource = useMemo(() => {
+    if (!status) return null;
+    if (job) {
+      const m = status.resources.find(
+        (r) =>
+          r.resource.showtime_id === job.resource.showtime_id &&
+          r.resource.seat_id === job.resource.seat_id
+      );
+      if (m) return m;
+    }
+    return status.resources.find((r) => r.state !== "RELEASED") ?? null;
+  }, [status, job]);
+
+  // Bug #81: Look up ticket's REAL showtime/movie by `job.ticket.showtime_id`!
+  const ticketShowtime = useMemo(() => {
+    if (!job?.ticket) return null;
+    return showtimes.find((s) => s.id === job.ticket!.showtime_id) ?? null;
+  }, [job, showtimes]);
+
+  const statusPillMeta = (st?: JobStatus) => {
+    switch (st) {
+      case "SUCCESS":
+      case "PROCESSING":
+        return "pill-held";
+      case "QUEUED":
+      case "WAITING":
+      case "BLOCKED":
+      case "SYNCING":
+        return "pill-wanted";
+      case "SEAT_TAKEN":
+      case "FAILED":
+      case "PARTITION_BLOCKED":
+        return "pill-sold";
+      default:
+        return "pill-epoch";
+    }
+  };
+
+  const renderJobHeadline = (j: BookingJobRecord | null) => {
+    if (!j) {
+      return status?.fault_mode === "RA_OFF"
+        ? "Chế độ RA_OFF: chọn ghế để ghi thẳng Storage (không qua RA)"
+        : "Chọn 1 hoặc nhiều ghế rồi bấm Đặt vé";
+    }
+    const prefix = `[${seatLabelById.get(j.resource.seat_id) ?? `Ghế #${j.resource.seat_id}`}] `;
+    switch (j.status) {
+      case "QUEUED":
+        return `${prefix}🕒 Đã vào hàng đợi cục bộ (QUEUED)...`;
+      case "WAITING":
+        return `${prefix}⏳ Đang xin quyền CS (${j.replies_received}/${j.replies_expected} REPLY)...`;
+      case "BLOCKED":
+        return `${prefix}⚠️ BLOCKED (>5s chưa đủ REPLY — vẫn đặt được ghế khác!)`;
+      case "PROCESSING":
+        return status?.fault_mode === "RA_OFF"
+          ? `${prefix}⚡ Đang ghi thẳng Storage (RA_OFF)...`
+          : `${prefix}🔓 HELD — Fence #${j.fencing_token ?? 0}${j.lease_remaining_ms != null ? ` • Lease ${(j.lease_remaining_ms / 1000).toFixed(1)}s` : ""}`;
+      case "SUCCESS":
+        return `${prefix}✅ Vé ${j.ticket?.ticket_id.slice(0, 8) ?? ""} đã COMMIT!`;
+      case "SEAT_TAKEN":
+        return `${prefix}❌ Ghế đã bán (SEAT_TAKEN)`;
+      case "PARTITION_BLOCKED":
+        return `${prefix}✂️ Bị chặn an toàn (PARTITION_BLOCKED${j.error_code ? `: ${j.error_code}` : ""})`;
+      case "SYNCING":
+        return `${prefix}🔄 Đang đồng bộ Dynamic Re-join (SYNCING${j.error_code ? `: ${j.error_code}` : ""})`;
+      case "FAILED":
+        return `${prefix}💥 Thất bại (${j.error_code ?? "FAILED"})`;
+    }
+  };
 
   return (
     <div className="app-shell">
@@ -376,16 +784,29 @@ export default function App() {
           <span className="pill pill-held mono">
             Node {status ? String(status.node_id).padStart(2, "0") : "—"}
             {status?.node_label ? ` • ${status.node_label}` : ""}
-            {status?.registered_url ? ` • ${status.registered_url.replace(/^https?:\/\//, "")}` : ` • ${status?.bind_addr ?? "..."}`}
+            {status?.registered_url ? ` • ${status.registered_url.replace(/^https?:\/\//, "")}` : status ? ` • ${status.bind_addr}` : ""}
           </span>
-          <span className="pill pill-epoch mono">Epoch {status?.epoch ?? 1}</span>
-          <span className={`pill mono ${status?.fault_mode === "RA_OFF" ? "pill-sold" : status?.fault_mode === "STRICT_RA" ? "pill-wanted" : "pill-held"}`}>
-            {status?.fault_mode === "RA_OFF"
-              ? "⚡ TẮT RA (HB OFF)"
-              : status?.fault_mode === "STRICT_RA"
-              ? "📘 RA THƯỜNG (HB OFF)"
-              : "🛡️ FD_LEASE (HB ON)"}
-          </span>
+          <span className="pill pill-epoch mono">Epoch {status?.epoch ?? "—"}</span>
+          {/* Bug #85: Separate loading badge when !status */}
+          {!status ? (
+            <span className="pill mono">⏳ Đang kết nối Node...</span>
+          ) : (
+            <span
+              className={`pill mono ${
+                status.fault_mode === "RA_OFF"
+                  ? "pill-sold"
+                  : status.fault_mode === "STRICT_RA"
+                  ? "pill-wanted"
+                  : "pill-held"
+              }`}
+            >
+              {status.fault_mode === "RA_OFF"
+                ? "⚡ TẮT RA (HB OFF)"
+                : status.fault_mode === "STRICT_RA"
+                ? "📘 RA THƯỜNG (HB OFF)"
+                : "🛡️ FD_LEASE (HB ON)"}
+            </span>
+          )}
           <span className="pill mono">Run: {status?.run_id ?? "..."}</span>
         </div>
         <div className="row-flex">
@@ -401,7 +822,9 @@ export default function App() {
               setDraftMonitorIp(ipToUse);
               setConnectError(null);
               setConnectModalOpen(true);
-              probeMonitorSlots(ipToUse, false, status?.registered_url);
+              if (ipToUse.trim()) {
+                probeMonitorSlots(ipToUse, false, status?.registered_url);
+              }
             }}
             title={
               status?.cluster_connected
@@ -409,7 +832,7 @@ export default function App() {
                 : "Kết nối Node này với Laptop 5 (Monitor)"
             }
           >
-            {status?.cluster_connected ? "🟢 LAN Monitor" : "🔗 Kết nối Monitor"}
+            {status?.cluster_connected ? `🟢 ${status.monitor_url.replace(/^https?:\/\//, "")}` : "🔗 Kết nối Monitor"}
           </button>
           {status?.demo_fault_controls && (
             <button
@@ -435,143 +858,272 @@ export default function App() {
           ⚠️ {apiError}
         </div>
       )}
+      {actionNotice && (
+        <div
+          className={`pill ${actionNotice.kind === "err" ? "pill-sold" : "pill-held"}`}
+          style={{ borderRadius: 8, padding: "4px 10px", justifyContent: "space-between", width: "100%" }}
+        >
+          <span>{actionNotice.kind === "err" ? "⚠️" : "✅"} {actionNotice.text}</span>
+          <button
+            className="btn"
+            style={{ padding: "1px 6px", fontSize: 10 }}
+            onClick={() => setActionNotice(null)}
+            aria-label="Đóng thông báo"
+          >
+            ✕
+          </button>
+        </div>
+      )}
 
       <div className="movie-strip">
-        {showtimes.map((st) => (
-          <div
-            key={st.id}
-            className={`movie-card ${st.id === selectedShowtimeId ? "active" : ""}`}
-            onClick={() => {
-              setSelectedShowtimeId(st.id);
-              setSelectedSeatId(null);
-            }}
-          >
-            <PosterSvg showtimeId={st.id} />
-            <div>
-              <div style={{ fontWeight: 800, fontSize: 12 }}>
-                {st.movie_title} • Suất #{st.id}
+        {showtimes.map((st) => {
+          const mv = movieById.get(st.movie_id);
+          const tStr = fmtStartTime(st.starts_at);
+          return (
+            <button
+              type="button"
+              key={st.id}
+              className={`movie-card ${st.id === selectedShowtimeId ? "active" : ""}`}
+              onClick={() => {
+                setSelectedShowtimeId(st.id);
+                setSelectedSeatIds([]);
+                // Bug #81: Clear finished job card when switching showtime so old ticket doesn't confuse user
+                if (job && TERMINAL_JOB_STATUSES.includes(job.status)) {
+                  setFocusedJobId(null);
+                }
+              }}
+            >
+              <PosterSvg showtimeId={st.id} />
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontWeight: 800, fontSize: 12, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                  {st.movie_title} • Suất #{st.id}
+                </div>
+                <div style={{ fontSize: 10.5, color: "var(--muted)" }}>
+                  {st.room_name}
+                  {tStr ? ` • 🕒 ${tStr}` : ""} • <b>{fmtVnd(st.price_vnd)}</b>
+                </div>
+                {mv && (
+                  <div style={{ fontSize: 9.5, color: "var(--muted)" }}>
+                    {mv.genre} • {mv.duration_minutes} phút
+                  </div>
+                )}
               </div>
-              <div style={{ fontSize: 10.5, color: "var(--muted)" }}>
-                {st.room_name} • <b>{fmtVnd(st.price_vnd)}</b>
-              </div>
-            </div>
-          </div>
-        ))}
+            </button>
+          );
+        })}
       </div>
 
       <div className="body-grid">
-        <div className="card" style={{ justifyContent: "center" }}>
+        <div className="card seat-card">
           <div className="card-header">
             <div className="card-title">
-              🪑 Sơ đồ ghế — {activeShowtime?.room_name ?? "Phòng 1"} • Suất #{selectedShowtimeId}
+              🪑 Sơ đồ ghế — {activeShowtime?.room_name ?? "Chưa chọn suất"} • Suất #{selectedShowtimeId ?? "—"} (Mỗi ghế 1 CS RA độc lập)
             </div>
-            <span style={{ fontSize: 10.5, color: "var(--muted)" }}>Storage Gateway :8090</span>
+            <span style={{ fontSize: 10, color: "var(--muted)" }}>Chọn nhiều ghế cùng lúc</span>
           </div>
           <div className="screen-bar">
             MÀN HÌNH CHIẾU — {(activeShowtime?.movie_title ?? "CINEMA").toUpperCase()}
           </div>
-          <div className="seat-grid">
-            {rows.map((r) => (
-              <React.Fragment key={r}>
-                <div className="row-lbl">{r}</div>
-                {seats
-                  .filter((s) => s.label.startsWith(r))
-                  .map((s) => {
-                    const cls =
-                      s.status === "SOLD"
-                        ? "sold"
-                        : s.seat_id === selectedSeatId
-                        ? "selected"
-                        : "available";
-                    return (
-                      <button
-                        key={s.seat_id}
-                        className={`seat ${cls}`}
-                        disabled={s.status === "SOLD"}
-                        onClick={() => {
-                          setSelectedSeatId(s.seat_id);
-                          if (!isPending) {
-                            setActiveJobId(null);
-                            setJob(null);
-                          }
-                        }}
-                      >
-                        {s.label}
-                        <span className="seat-sub">
-                          {s.status === "SOLD"
-                            ? `N${s.ticket?.booked_by_node ?? "?"}✓`
-                            : s.seat_id === selectedSeatId
-                            ? "Chọn"
-                            : "Trống"}
-                        </span>
-                      </button>
-                    );
-                  })}
+          <div
+            className="seat-grid"
+            style={{ gridTemplateColumns: `18px repeat(${maxSeatCols}, minmax(0, 1fr))` }}
+          >
+            {seatRows.map(({ letter, list }) => (
+              <React.Fragment key={letter}>
+                <div className="row-lbl">{letter}</div>
+                {list.map((s) => {
+                  const localRes = status?.resources.find(
+                    (rs) => rs.resource.showtime_id === selectedShowtimeId && rs.resource.seat_id === s.seat_id
+                  );
+                  const seatJob = Object.values(jobsMap).find(
+                    (j) =>
+                      j.resource.showtime_id === selectedShowtimeId &&
+                      j.resource.seat_id === s.seat_id &&
+                      ["QUEUED", "WAITING", "BLOCKED", "PROCESSING"].includes(j.status)
+                  );
+                  const isMineSold = s.status === "SOLD" && s.ticket?.booked_by_node === status?.node_id;
+                  const isSeatHeld = localRes?.state === "HELD" || seatJob?.status === "PROCESSING";
+                  const isSeatWaiting = localRes?.state === "WANTED" || Boolean(seatJob);
+                  const isPicked = selectedSeatIds.includes(s.seat_id);
+                  const cls =
+                    s.status === "SOLD"
+                      ? isMineSold
+                        ? "sold-mine"
+                        : "sold"
+                      : isSeatHeld
+                      ? "held"
+                      : isSeatWaiting
+                      ? "waiting"
+                      : isPicked
+                      ? "selected"
+                      : "available";
+                  const subText =
+                    s.status === "SOLD"
+                      ? isMineSold
+                        ? "Bạn✓"
+                        : `N${s.ticket?.booked_by_node ?? "?"}✓`
+                      : isSeatHeld
+                      ? status?.fault_mode === "RA_OFF"
+                        ? "WRITE"
+                        : "HELD"
+                      : isSeatWaiting
+                      ? seatJob?.status === "BLOCKED"
+                        ? "BLOCK"
+                        : `W ${seatJob?.replies_received ?? 0}/${seatJob?.replies_expected ?? status?.replies_expected ?? 3}`
+                      : isPicked
+                      ? "Chọn ✓"
+                      : "Trống";
+                  return (
+                    <button
+                      type="button"
+                      key={s.seat_id}
+                      className={`seat ${cls}`}
+                      disabled={s.status === "SOLD" || isSeatHeld || isSeatWaiting}
+                      onClick={() => {
+                        setSelectedSeatIds((prev) =>
+                          prev.includes(s.seat_id) ? prev.filter((id) => id !== s.seat_id) : [...prev, s.seat_id]
+                        );
+                      }}
+                    >
+                      {s.label}
+                      <span className="seat-sub">{subText}</span>
+                    </button>
+                  );
+                })}
               </React.Fragment>
             ))}
+          </div>
+          <div className="seat-legend">
+            <span><i className="sw" style={{ background: light ? "#f8fafc" : "#1e293b", borderColor: "#94a3b8" }} />Trống</span>
+            <span><i className="sw" style={{ background: light ? "#dbeafe" : "rgba(37,99,235,0.4)", borderColor: "#38bdf8" }} />Đang chọn</span>
+            <span><i className="sw" style={{ background: light ? "#fef3c7" : "rgba(245,158,11,0.35)", borderColor: "#f59e0b" }} />Chờ CS (WANTED)</span>
+            <span><i className="sw" style={{ background: light ? "#bbf7d0" : "rgba(34,197,94,0.4)", borderColor: "#22c55e" }} />Giữ CS (HELD)</span>
+            <span><i className="sw" style={{ background: light ? "#ede9fe" : "rgba(139,92,246,0.35)", borderColor: "#a78bfa" }} />Vé của bạn</span>
+            <span><i className="sw" style={{ background: light ? "#fee2e2" : "rgba(239,68,68,0.35)", borderColor: "#ef4444" }} />Máy khác đặt</span>
           </div>
         </div>
 
         <div className="card">
           <div className="card-header">
-            <div className="card-title">🎫 Đặt vé &amp; Tiến trình Ricart–Agrawala</div>
-            <span className="pill pill-epoch mono">{job?.status ?? "IDLE"}</span>
+            <div className="card-title">🎫 Đặt vé &amp; Tiến trình Ricart–Agrawala (Độc lập từng ghế)</div>
+            <span className={`pill mono ${statusPillMeta(job?.status)}`}>{job?.status ?? "IDLE"}</span>
           </div>
 
-          <div style={{ display: "grid", gridTemplateColumns: "1.2fr 0.75fr 0.85fr", gap: 6 }}>
+          <div style={{ display: "grid", gridTemplateColumns: "1.1fr 1fr 0.85fr", gap: 6 }}>
             <div>
-              <div style={{ fontSize: 9.5, color: "var(--muted)", fontWeight: 700 }}>KHÁCH HÀNG</div>
+              <label htmlFor="customer-name-input" style={{ fontSize: 9.5, color: "var(--muted)", fontWeight: 700, display: "block" }}>
+                KHÁCH HÀNG
+              </label>
               <input
+                id="customer-name-input"
                 className="input"
+                maxLength={40}
+                disabled={submitBusy}
                 value={customerName}
                 onChange={(e) => setCustomerName(e.target.value)}
               />
             </div>
-            <div style={{ border: "1px solid var(--border)", borderRadius: 7, padding: "4px 8px" }}>
-              <div style={{ fontSize: 9.5, color: "var(--muted)" }}>Ghế chọn</div>
-              <div className="mono" style={{ fontWeight: 800, color: "var(--wanted)" }}>
-                {selectedSeat?.label ?? "—"}
+            <div style={{ border: "1px solid var(--border)", borderRadius: 7, padding: "4px 8px", overflow: "hidden" }}>
+              <div style={{ fontSize: 9.5, color: "var(--muted)", display: "flex", justifyContent: "space-between" }}>
+                <span>Ghế chọn ({selectedSeats.length})</span>
+                {selectedSeats.length > 0 && (
+                  <button
+                    type="button"
+                    style={{ background: "none", border: "none", padding: 0, cursor: "pointer", color: "var(--req)", fontSize: 9.5, fontWeight: 700 }}
+                    onClick={() => setSelectedSeatIds([])}
+                  >
+                    Xóa
+                  </button>
+                )}
+              </div>
+              <div className="mono" style={{ fontWeight: 800, color: "var(--req)", whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" }}>
+                {selectedSeats.length > 0 ? selectedSeats.map((s) => s.label).join(", ") : "—"}
               </div>
             </div>
             <div style={{ border: "1px solid var(--border)", borderRadius: 7, padding: "4px 8px" }}>
-              <div style={{ fontSize: 9.5, color: "var(--muted)" }}>Giá vé</div>
+              <div style={{ fontSize: 9.5, color: "var(--muted)" }}>Tổng tiền</div>
               <div className="mono" style={{ fontWeight: 800 }}>
-                {activeShowtime ? fmtVnd(activeShowtime.price_vnd) : "—"}
+                {activeShowtime ? fmtVnd(activeShowtime.price_vnd * Math.max(1, selectedSeats.length)) : "—"}
               </div>
             </div>
           </div>
 
           <div className="row-flex">
             <button
+              type="button"
               className="btn primary"
               style={{ flex: 1 }}
-              disabled={!selectedSeat || isPending || status?.active_fault === "DEAD"}
+              disabled={selectedSeats.length === 0 || Boolean(bookingBlockReason) || submitBusy}
+              title={bookingBlockReason ?? "Gửi yêu cầu đặt vé"}
               onClick={submitBooking}
             >
-              Xác nhận đặt vé (Gửi REQUEST tới {status?.replies_expected ?? 3} Peer)
+              {bookingBlockReason
+                ? `⛔ ${bookingBlockReason}`
+                : status?.fault_mode === "RA_OFF"
+                ? `⚡ Đặt ${selectedSeats.length || 1} ghế trực tiếp (RA_OFF — 0 REQUEST)`
+                : selectedSeats.length > 1
+                ? `🎟️ Đặt ${selectedSeats.length} ghế song song (${status?.replies_expected ?? 3} Peer/ghế)`
+                : `🎟️ Xác nhận đặt vé (Gửi REQUEST tới ${status?.replies_expected ?? 3} Peer)`}
             </button>
             {isHeldNow && (
-              <button className="btn success" onClick={releaseCs}>
+              <button type="button" className="btn success" onClick={releaseCs}>
                 ✅ Commit &amp; Thoát CS
               </button>
             )}
           </div>
 
+          {jobOrder.length > 0 && (
+            <div className="job-strip mono">
+              {jobOrder.slice(0, 10).map((jid) => {
+                const rec = jobsMap[jid];
+                if (!rec) return null;
+                const lbl = seatLabelById.get(rec.resource.seat_id) ?? `#${rec.resource.seat_id}`;
+                const active = job?.request_id === jid;
+                const icon =
+                  rec.status === "SUCCESS"
+                    ? "✅"
+                    : rec.status === "SEAT_TAKEN"
+                    ? "❌"
+                    : rec.status === "PROCESSING"
+                    ? "🔓"
+                    : rec.status === "BLOCKED"
+                    ? "⚠️"
+                    : rec.status === "PARTITION_BLOCKED"
+                    ? "✂️"
+                    : rec.status === "SYNCING"
+                    ? "🔄"
+                    : rec.status === "FAILED"
+                    ? "💥"
+                    : "⏳";
+                const cls =
+                  rec.status === "SUCCESS" || rec.status === "PROCESSING"
+                    ? "success"
+                    : rec.status === "SEAT_TAKEN" || rec.status === "FAILED" || rec.status === "PARTITION_BLOCKED"
+                    ? "danger"
+                    : "warn";
+                return (
+                  <button
+                    type="button"
+                    key={jid}
+                    className={`btn ${active ? "primary" : cls}`}
+                    style={{ padding: "2px 6px", fontSize: 10 }}
+                    onClick={() => setFocusedJobId(jid)}
+                    title={`Xem tiến trình RA của ghế ${lbl} (${rec.status})`}
+                  >
+                    {icon} {lbl} ({rec.replies_received}/{rec.replies_expected})
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           <div style={{ border: "1px solid var(--border)", borderRadius: 8, padding: 6 }}>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, fontWeight: 700, marginBottom: 4 }}>
-              <span>
-                {job?.status === "SUCCESS"
-                  ? `✅ Vé ${job.ticket?.ticket_id.slice(0, 8)} đã COMMIT!`
-                  : job?.status === "SEAT_TAKEN"
-                  ? "❌ Ghế đã bán (SEAT_TAKEN)"
-                  : job?.status === "PROCESSING"
-                  ? `🔓 HELD — Fence #${job.fencing_token ?? 0}`
-                  : job?.status === "BLOCKED"
-                  ? "⚠️ BLOCKED — Chờ REPLY an toàn"
-                  : "Sẵn sàng gửi REQUEST"}
-              </span>
-              <span className="mono">
-                REPLY: {job?.replies_received ?? 0} / {job?.replies_expected ?? status?.replies_expected ?? 3}
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, fontWeight: 700, marginBottom: 4, gap: 6 }}>
+              <span>{renderJobHeadline(job)}</span>
+              <span className="mono" style={{ flexShrink: 0 }}>
+                {status?.fault_mode === "RA_OFF"
+                  ? "RA_OFF (0/0)"
+                  : `REPLY: ${job?.replies_received ?? 0} / ${job?.replies_expected ?? status?.replies_expected ?? 3}`}
               </span>
             </div>
             <div className="progress-bg">
@@ -579,7 +1131,11 @@ export default function App() {
                 className="progress-fill"
                 style={{
                   width: `${
-                    (job?.replies_expected ?? status?.replies_expected ?? 3) > 0
+                    status?.fault_mode === "RA_OFF"
+                      ? job?.status === "SUCCESS"
+                        ? 100
+                        : 0
+                      : (job?.replies_expected ?? status?.replies_expected ?? 3) > 0
                       ? Math.min(
                           100,
                           ((job?.replies_received ?? 0) /
@@ -594,12 +1150,39 @@ export default function App() {
             <div className="peer-grid mono">
               {otherPeers.map((p) => {
                 const ph = status?.peer_health.find((x) => x.peer_id === p);
+                const registered = Boolean(ph);
                 const got = job?.received_peers.includes(p);
                 const excl = ph ? !ph.in_active_members : false;
-                const cls = excl ? "excl" : got ? "ok" : ph && !ph.reachable ? "off" : isPending ? "wait" : "";
+                const suspected = Boolean(ph?.suspected);
+                const cls = !registered
+                  ? ""
+                  : excl
+                  ? "excl"
+                  : got
+                  ? "ok"
+                  : suspected
+                  ? "suspected"
+                  : ph && !ph.reachable
+                  ? "off"
+                  : focusedPending && status?.fault_mode !== "RA_OFF"
+                  ? "wait"
+                  : "";
                 return (
                   <div key={p} className={`peer-chip ${cls}`}>
-                    N{p} {excl ? "(loại)" : got ? "✓ REP" : ph && !ph.reachable ? "✗ OFF" : isPending ? "⏳ chờ" : "•"}
+                    N{p}{" "}
+                    {!registered
+                      ? "(chưa nối)"
+                      : excl
+                      ? "(loại)"
+                      : got
+                      ? "✓ REP"
+                      : suspected
+                      ? "⚠ SUSPECT"
+                      : ph && !ph.reachable
+                      ? "✗ OFF"
+                      : focusedPending && status?.fault_mode !== "RA_OFF"
+                      ? "⏳ chờ"
+                      : "• OK"}
                   </div>
                 );
               })}
@@ -653,7 +1236,9 @@ export default function App() {
                 <span className="mono">PG COMMITTED ✓</span>
               </div>
               <div style={{ fontSize: 11 }}>
-                {activeShowtime?.movie_title} • Ghế <b>{job.ticket.seat_label}</b> • {job.ticket.customer_name} • {fmtVnd(job.ticket.price_vnd)}
+                {ticketShowtime?.movie_title ?? `Suất #${job.ticket.showtime_id}`}
+                {ticketShowtime?.starts_at ? ` (${fmtStartTime(ticketShowtime.starts_at)})` : ""} • Ghế{" "}
+                <b>{job.ticket.seat_label}</b> • {job.ticket.customer_name} • {fmtVnd(job.ticket.price_vnd)}
               </div>
             </div>
           )}
@@ -663,22 +1248,46 @@ export default function App() {
               <div style={{ fontSize: 11 }}>Máy khác đã vào CS trước và COMMIT ghế này. Hãy chọn ghế trống khác!</div>
             </div>
           )}
+          {job && ["FAILED", "PARTITION_BLOCKED", "SYNCING"].includes(job.status) && (
+            <div style={{ border: "1.5px dashed var(--sold)", borderRadius: 8, padding: "6px 10px", background: "rgba(239,68,68,0.12)", flexShrink: 0 }}>
+              <div style={{ fontWeight: 800, color: "var(--sold)" }}>
+                {job.status === "PARTITION_BLOCKED"
+                  ? "✂️ KHÓA AN TOÀN NHÁNH THIỂU SỐ (PARTITION_BLOCKED)"
+                  : job.status === "SYNCING"
+                  ? "🔄 ĐANG ĐỒNG BỘ DYNAMIC RE-JOIN (SYNCING)"
+                  : "💥 ĐẶT VÉ THẤT BẠI (FAILED)"}
+              </div>
+              <div className="mono" style={{ fontSize: 10.5 }}>
+                Mã lỗi: <b>{job.error_code ?? job.status}</b> — Hãy kiểm tra kết nối / chế độ rồi thử lại an toàn.
+              </div>
+            </div>
+          )}
         </div>
       </div>
 
       <div className="footer">
-        <div className="footer-top mono" style={{ fontSize: 11 }}>
+        <div className="footer-top mono" style={{ fontSize: 10.5 }}>
           <div>
-            <b>Node {status?.node_id ?? "—"}</b> • Sync: {status?.is_synced ? "✓" : "✗"}
+            <b>Node {status?.node_id ?? "—"}</b> • Sync: {status?.is_synced ? "✓" : "✗"} • Ep {status?.epoch ?? "—"}
           </div>
           <div>
             Clock: <b>{status?.clock ?? 0}</b> • Active: [{(status?.active_members ?? []).join(",")}]
           </div>
           <div>
-            RA: <b>{status?.resources.find((r) => r.state !== "RELEASED")?.state ?? "RELEASED"}</b> • CS: <b>{status?.cs_mode ?? "AUTO"}</b> ({status ? (status.cs_hold_ms / 1000).toFixed(1) : "0"}s)
+            RA: <b>{footerResource?.state ?? "RELEASED"}</b>
+            {footerResource?.request_ts ? ` (ts=${footerResource.request_ts})` : ""}
+            {footerResource && footerResource.deferred_peers.length > 0
+              ? ` • Def:[${footerResource.deferred_peers.join(",")}]`
+              : ""}
+            {footerResource?.lease_remaining_ms != null
+              ? ` • Lease:${(footerResource.lease_remaining_ms / 1000).toFixed(1)}s`
+              : ""}
           </div>
           <div>
-            Fault: <b style={{ color: status?.active_fault === "NONE" ? "var(--held)" : "var(--sold)" }}>{status?.active_fault ?? "NONE"}</b>
+            CS: <b>{status?.cs_mode ?? "AUTO"}</b> ({status ? (status.cs_hold_ms / 1000).toFixed(1) : "0"}s) • Fault:{" "}
+            <b style={{ color: status?.active_fault === "NONE" ? "var(--held)" : "var(--sold)" }}>
+              {status?.active_fault ?? "NONE"}
+            </b>
           </div>
         </div>
         {status?.demo_fault_controls && (
@@ -687,49 +1296,110 @@ export default function App() {
               🎛️ Tự giả lập sự cố trên Node {status.node_id}:
             </span>
             <div className="row-flex">
-              <button className={`btn ${status.active_fault === "DEAD" ? "primary" : "danger"}`} style={status.active_fault === "DEAD" ? { background: "#b91c1c", borderColor: "#f87171" } : undefined} onClick={() => triggerFault("DEAD")}>💀 Giả lập DEAD</button>
-              <button className={`btn ${status.active_fault === "LAG_TIMEOUT" ? "primary" : "warn"}`} style={status.active_fault === "LAG_TIMEOUT" ? { background: "#b45309", borderColor: "#fbbf24" } : undefined} onClick={() => triggerFault("LAG_TIMEOUT")}>🐢 Lag / Timeout</button>
-              <button className={`btn ${status.active_fault === "PARTITION" ? "primary" : "warn"}`} style={status.active_fault === "PARTITION" ? { background: "#b45309", borderColor: "#fbbf24" } : undefined} onClick={() => triggerFault("PARTITION")}>✂️ Tách mạng (3–1)</button>
-              <button className="btn success" disabled={status.active_fault === "NONE"} onClick={() => triggerFault("NONE", true)}>🔄 Tắt lỗi &amp; Tái gia nhập</button>
+              <button
+                type="button"
+                className={`btn ${status.active_fault === "NONE" ? "success" : ""}`}
+                disabled={status.active_fault === "NONE"}
+                onClick={() => triggerFault("NONE", false)}
+                title="Tắt sự cố lag/mất gói/tách mạng không xóa RAM"
+              >
+                🟢 Bình thường
+              </button>
+              <button
+                type="button"
+                className={`btn ${status.active_fault === "DEAD" ? "primary" : "danger"}`}
+                style={status.active_fault === "DEAD" ? { background: "#b91c1c", borderColor: "#f87171" } : undefined}
+                onClick={() => triggerFault("DEAD")}
+              >
+                💀 DEAD
+              </button>
+              <button
+                type="button"
+                className={`btn ${status.active_fault === "LAG_TIMEOUT" ? "primary" : "warn"}`}
+                style={status.active_fault === "LAG_TIMEOUT" ? { background: "#b45309", borderColor: "#fbbf24" } : undefined}
+                onClick={() => triggerFault("LAG_TIMEOUT")}
+              >
+                🐢 Lag / Timeout
+              </button>
+              <button
+                type="button"
+                className={`btn ${status.active_fault === "PACKET_LOSS" ? "primary" : "warn"}`}
+                style={status.active_fault === "PACKET_LOSS" ? { background: "#b45309", borderColor: "#fbbf24" } : undefined}
+                onClick={() => triggerFault("PACKET_LOSS")}
+              >
+                📉 Mất gói (50%)
+              </button>
+              <button
+                type="button"
+                className={`btn ${status.active_fault === "PARTITION" ? "primary" : "warn"}`}
+                style={status.active_fault === "PARTITION" ? { background: "#b45309", borderColor: "#fbbf24" } : undefined}
+                onClick={() => triggerFault("PARTITION")}
+              >
+                ✂️ Tách mạng (3–1)
+              </button>
+              <button
+                type="button"
+                className="btn success"
+                disabled={status.active_fault === "NONE" && status.is_synced}
+                onClick={() => triggerFault("NONE", true)}
+              >
+                🔄 Tái gia nhập (Re-join)
+              </button>
             </div>
           </div>
         )}
       </div>
 
       {connectModalOpen && (
-        <div className="modal-backdrop" onClick={() => status?.cluster_connected && setConnectModalOpen(false)}>
-          <div className="modal" style={{ width: 470 }} onClick={(e) => e.stopPropagation()}>
-            <div style={{ fontWeight: 800, fontSize: 15 }}>🔗 Kết nối máy này vào cụm 5 Laptop LAN</div>
+        <div className="modal-backdrop" onClick={() => setConnectModalOpen(false)}>
+          <div
+            className="modal"
+            style={{ width: 470 }}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="connect-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div id="connect-modal-title" style={{ fontWeight: 800, fontSize: 15 }}>
+              🔗 Kết nối máy này vào cụm 5 Laptop LAN
+            </div>
             <div style={{ fontSize: 11.5, color: "var(--muted)", lineHeight: 1.45 }}>
               Nhập <b>IP Laptop 5 (Monitor)</b> để kiểm tra slot trống, đặt tên định danh máy và chọn <b>Node 1–4</b> chưa có người dùng.
             </div>
             <div>
-              <div style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700, marginBottom: 4 }}>
+              <label htmlFor="monitor-ip-input" style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700, marginBottom: 4, display: "block" }}>
                 1. Địa chỉ IP của Laptop 5 (Monitor — cổng 8090):
-              </div>
+              </label>
               <div className="row-flex" style={{ gap: 6 }}>
                 <input
+                  id="monitor-ip-input"
                   className="input mono"
                   style={{ flex: 1 }}
-                  placeholder="Ví dụ: 192.168.1.170 hoặc 192.168.1.170:8090"
+                  placeholder="Nhập IP Laptop 5, ví dụ: 192.168.1.170:8090"
                   value={draftMonitorIp}
                   onChange={(e) => setDraftMonitorIp(e.target.value)}
                   onBlur={() => probeMonitorSlots(draftMonitorIp, !status?.cluster_connected, status?.registered_url)}
                   onKeyDown={(e) => e.key === "Enter" && !connectBusy && submitClusterConnect(false)}
                 />
                 <button
+                  type="button"
                   className="btn"
-                  disabled={probeBusy}
+                  disabled={probeBusy || !draftMonitorIp.trim()}
                   onClick={() => probeMonitorSlots(draftMonitorIp, !status?.cluster_connected, status?.registered_url)}
                   title="Kiểm tra các Node 1–4 nào đã có người chọn trên Monitor"
                 >
                   {probeBusy ? "⏳..." : "🔍 Kiểm tra"}
                 </button>
               </div>
+              {probeError && (
+                <div className="pill pill-sold" style={{ marginTop: 6, borderRadius: 6, padding: "4px 8px", whiteSpace: "normal" }}>
+                  ⚠️ {probeError}
+                </div>
+              )}
             </div>
             <div>
               <div style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700, marginBottom: 4 }}>
-                2. Chọn vai trò Node của máy này {probeInfo ? `(Run: ${probeInfo.run_id})` : ""}:
+                2. Chọn vai trò Node của máy này {probeInfo ? `(Run: ${probeInfo.run_id})` : "(chưa probe Monitor)"}:
               </div>
               <div style={{ display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: 6 }}>
                 {[1, 2, 3, 4].map((id) => {
@@ -741,6 +1411,7 @@ export default function App() {
                   const shortHost = ownerUrl ? ownerUrl.replace(/^https?:\/\//, "").replace(/:8080$/, "") : "";
                   return (
                     <button
+                      type="button"
                       key={id}
                       className={`btn ${selected ? "primary" : takenByOther ? "danger" : ""}`}
                       style={{
@@ -755,11 +1426,15 @@ export default function App() {
                       <div style={{ fontWeight: 800, fontSize: 12, display: "flex", width: "100%", justifyContent: "space-between" }}>
                         <span>Node {id}</span>
                         <span style={{ fontSize: 9.5 }}>
-                          {isSelf ? "✓ Máy này" : takenByOther ? "🔒 Đã dùng" : "🟢 Trống"}
+                          {!probeInfo ? "❔ Chưa kiểm tra" : isSelf ? "✓ Máy này" : takenByOther ? "🔒 Đã dùng" : "🟢 Trống"}
                         </span>
                       </div>
                       <div className="mono" style={{ fontSize: 9.5, opacity: 0.85 }}>
-                        {ownerUrl ? `${ownerLabel || `N${id}`} (${shortHost})` : "Sẵn sàng chọn"}
+                        {!probeInfo
+                          ? "Bấm 'Kiểm tra' để xem slot"
+                          : ownerUrl
+                          ? `${ownerLabel || `N${id}`} (${shortHost})`
+                          : "Sẵn sàng chọn"}
                       </div>
                     </button>
                   );
@@ -767,10 +1442,11 @@ export default function App() {
               </div>
             </div>
             <div>
-              <div style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700, marginBottom: 4 }}>
+              <label htmlFor="node-label-input" style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700, marginBottom: 4, display: "block" }}>
                 3. Tên định danh máy / người dùng (hiển thị trên Monitor &amp; vé):
-              </div>
+              </label>
               <input
+                id="node-label-input"
                 className="input"
                 maxLength={32}
                 placeholder={`Ví dụ: Laptop Long, Máy A... (mặc định Máy N${draftNodeId})`}
@@ -785,10 +1461,10 @@ export default function App() {
               </div>
             )}
             <div className="row-flex" style={{ justifyContent: "flex-end", marginTop: 4 }}>
-              {status?.cluster_connected && (
-                <button className="btn" onClick={() => setConnectModalOpen(false)}>Đóng</button>
-              )}
-              <button className="btn primary" disabled={connectBusy} onClick={() => submitClusterConnect(false)}>
+              <button type="button" className="btn" onClick={() => setConnectModalOpen(false)}>
+                Đóng
+              </button>
+              <button type="button" className="btn primary" disabled={connectBusy} onClick={() => submitClusterConnect(false)}>
                 {connectBusy ? "⏳ Đang kết nối..." : `🔗 Kết nối làm Node ${draftNodeId}`}
               </button>
             </div>
@@ -798,16 +1474,26 @@ export default function App() {
 
       {csModalOpen && (
         <div className="modal-backdrop" onClick={() => setCsModalOpen(false)}>
-          <div className="modal" onClick={(e) => e.stopPropagation()}>
-            <div style={{ fontWeight: 800, fontSize: 14 }}>⚙️ Tự cấu hình CS cục bộ (Node {status?.node_id})</div>
+          <div
+            className="modal"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="cs-modal-title"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div id="cs-modal-title" style={{ fontWeight: 800, fontSize: 14 }}>
+              ⚙️ Tự cấu hình CS cục bộ (Node {status?.node_id})
+            </div>
             <div className="row-flex">
               <button
+                type="button"
                 className={`btn ${draftCsMode === "AUTO" ? "primary" : ""}`}
                 onClick={() => setDraftCsMode("AUTO")}
               >
                 ⚡ Tự động (AUTO)
               </button>
               <button
+                type="button"
                 className={`btn ${draftCsMode === "MANUAL_HOLD" ? "success" : ""}`}
                 onClick={() => setDraftCsMode("MANUAL_HOLD")}
               >
@@ -815,16 +1501,38 @@ export default function App() {
               </button>
             </div>
             <div>
-              <div style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700 }}>Thời gian giữ CS (giây — 0s = chạy thật)</div>
-              <input className="input mono" type="number" min="0" max="60" step="0.1" value={draftHoldSec} onChange={(e) => setDraftHoldSec(e.target.value)} />
+              <label htmlFor="cs-hold-input" style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700, display: "block" }}>
+                Thời gian giữ CS (giây — 0s đến 60s)
+              </label>
+              <input
+                id="cs-hold-input"
+                className="input mono"
+                type="number"
+                min="0"
+                max="60"
+                step="0.1"
+                value={draftHoldSec}
+                onChange={(e) => setDraftHoldSec(e.target.value)}
+              />
             </div>
             <div>
-              <div style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700 }}>CS Lease TTL (giây, FD_LEASE)</div>
-              <input className="input mono" type="number" min="2" max="60" step="0.5" value={draftLeaseSec} onChange={(e) => setDraftLeaseSec(e.target.value)} />
+              <label htmlFor="cs-lease-input" style={{ fontSize: 10.5, color: "var(--muted)", fontWeight: 700, display: "block" }}>
+                CS Lease TTL (giây — 0.5s đến 60s, FD_LEASE)
+              </label>
+              <input
+                id="cs-lease-input"
+                className="input mono"
+                type="number"
+                min="0.5"
+                max="60"
+                step="0.5"
+                value={draftLeaseSec}
+                onChange={(e) => setDraftLeaseSec(e.target.value)}
+              />
             </div>
             <div className="row-flex" style={{ justifyContent: "flex-end" }}>
-              <button className="btn" onClick={() => setCsModalOpen(false)}>Đóng</button>
-              <button className="btn primary" onClick={saveCsConfig}>💾 Áp dụng</button>
+              <button type="button" className="btn" onClick={() => setCsModalOpen(false)}>Đóng</button>
+              <button type="button" className="btn primary" onClick={saveCsConfig}>💾 Áp dụng</button>
             </div>
           </div>
         </div>

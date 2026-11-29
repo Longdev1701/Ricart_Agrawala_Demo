@@ -73,6 +73,23 @@ export interface RunSnapshot {
   recent_events: IngestedEvent[];
 }
 
+export interface RunMetrics {
+  run_id: string;
+  request_count: number;
+  success: number;
+  seat_taken: number;
+  error: number;
+  blocked: number;
+  request_msgs: number;
+  reply_msgs: number;
+  retries: number;
+  p50_wait_ms: number;
+  p95_wait_ms: number;
+  p50_cs_ms: number;
+  p95_cs_ms: number;
+  cs_check: string;
+}
+
 export interface ConnectivityReportDto {
   checked_at: string;
   expected_run_id: string;
@@ -90,6 +107,7 @@ export interface ConnectivityReportDto {
     epoch?: number | null;
     fault_mode?: string | null;
     active_fault?: string | null;
+    last_heartbeat_ms_ago?: number | null;
   }[];
   mesh_matrix: Record<string, Record<string, boolean>>;
   mesh_ok_links: number;
@@ -100,6 +118,10 @@ export interface MonitorInfoDto {
   bind_addr: string;
   lan_urls: string[];
   run_id: string;
+  fault_mode: "RA_OFF" | "STRICT_RA" | "FD_LEASE";
+  cs_mode: "AUTO" | "MANUAL_HOLD";
+  cs_hold_ms: number;
+  lease_ttl_ms: number;
   registered_nodes: Record<string, string>;
   node_labels?: Record<string, string>;
 }

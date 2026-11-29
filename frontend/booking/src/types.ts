@@ -1,3 +1,22 @@
+export type JobStatus =
+  | "QUEUED"
+  | "WAITING"
+  | "BLOCKED"
+  | "PROCESSING"
+  | "SUCCESS"
+  | "SEAT_TAKEN"
+  | "FAILED"
+  | "PARTITION_BLOCKED"
+  | "SYNCING";
+
+export interface MovieDto {
+  id: number;
+  title: string;
+  genre: string;
+  duration_minutes: number;
+  poster_url: string;
+}
+
 export interface ShowtimeDto {
   id: number;
   movie_id: number;
@@ -32,7 +51,7 @@ export interface BookingJobRecord {
   request_id: string;
   resource: { showtime_id: number; seat_id: number };
   customer_name: string;
-  status: string;
+  status: JobStatus;
   epoch: number;
   request_ts?: number | null;
   replies_received: number;
@@ -43,6 +62,7 @@ export interface BookingJobRecord {
   lease_remaining_ms?: number | null;
   ticket?: TicketDto | null;
   error_code?: string | null;
+  updated_at?: string;
 }
 
 export interface LocalLogEntry {
@@ -101,6 +121,10 @@ export interface MonitorProbeInfo {
   bind_addr: string;
   lan_urls: string[];
   run_id: string;
+  fault_mode?: "RA_OFF" | "STRICT_RA" | "FD_LEASE";
+  cs_mode?: "AUTO" | "MANUAL_HOLD";
+  cs_hold_ms?: number;
+  lease_ttl_ms?: number;
   registered_nodes: Record<string, string>;
   node_labels?: Record<string, string>;
 }
