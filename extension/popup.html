@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="vi">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RA Sync 0.01ms</title>
+    <link rel="stylesheet" href="fonts.css" />
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="wrap">
+      <header class="hdr">
+        <div class="brand">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="9" />
+              <polyline points="12 7 12 12 15.5 14" />
+            </svg>
+          </span>
+          <span class="title">RA Sync 0.01ms</span>
+        </div>
+        <span id="role-badge" class="badge mono">—</span>
+      </header>
+
+      <section class="card">
+        <div class="row-between">
+          <span class="lbl">Tab hiện tại</span>
+          <span id="tab-status" class="mono small">...</span>
+        </div>
+        <div id="tab-meta" class="meta mono"></div>
+        <div class="btn-grid">
+          <button id="btn-toggle-hud" type="button" class="btn primary">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="3" y1="9" x2="21" y2="9"/></svg>
+            Bật / Ẩn HUD
+          </button>
+          <button id="btn-pick-el" type="button" class="btn">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><line x1="12" y1="2" x2="12" y2="6"/><line x1="12" y1="18" x2="12" y2="22"/><line x1="2" y1="12" x2="6" y2="12"/><line x1="18" y1="12" x2="22" y2="12"/></svg>
+            Chọn nút
+          </button>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="row-between">
+          <span class="lbl">Tab cục bộ (<span id="local-count">0</span>)</span>
+          <button id="btn-refresh" type="button" class="btn xs">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+            Quét
+          </button>
+        </div>
+        <div id="local-list" class="chips mono"></div>
+        <div class="quick-row">
+          <input
+            id="quick-seat"
+            class="input mono"
+            type="text"
+            list="popup-seat-list"
+            pattern="^[A-Za-z][0-9]{1,2}(\s*,\s*[A-Za-z][0-9]{1,2})*$"
+            spellcheck="false"
+            placeholder="Ghế"
+            value="A05"
+            aria-label="Ghế mục tiêu"
+          />
+          <datalist id="popup-seat-list"></datalist>
+          <input
+            id="quick-time"
+            class="input mono"
+            type="time"
+            step="0.001"
+            aria-label="Giờ bắt đầu"
+            title="Giờ bắt đầu"
+          />
+          <button id="btn-quick-fire" type="button" class="btn primary">
+            <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            Hẹn giờ
+          </button>
+        </div>
+        <div class="row-between">
+          <span id="quick-msg" class="msg mono"></span>
+          <div class="preset-mini">
+            <button id="btn-q-min" type="button" class="btn xs">Phút tới</button>
+            <button id="btn-q-10s" type="button" class="btn xs">+10s</button>
+          </div>
+        </div>
+      </section>
+
+      <button id="btn-open-controller" type="button" class="btn full-btn">
+        <svg class="ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+        Mở bảng điều khiển
+      </button>
+    </div>
+
+    <script src="precision-timer.js"></script>
+    <script src="popup.js"></script>
+  </body>
+</html>
