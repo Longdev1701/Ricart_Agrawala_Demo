@@ -114,6 +114,7 @@ export default function App() {
   });
   const [focusedJobId, setFocusedJobId] = useState<string | null>(() => localStorage.getItem(JOB_STORAGE_KEY));
   const [submitBusy, setSubmitBusy] = useState(false);
+  const [logFilter, setLogFilter] = useState<"ALL" | "RA" | "CS" | "FD">("ALL");
 
   const [csModalOpen, setCsModalOpen] = useState(false);
   const [draftCsMode, setDraftCsMode] = useState<"AUTO" | "MANUAL_HOLD">("AUTO");
@@ -464,8 +465,8 @@ export default function App() {
     if (!status.cluster_connected) return "Chưa kết nối cụm LAN Monitor";
     if (status.active_fault === "DEAD") return "Node đang ở trạng thái DEAD";
     if (status.fault_mode !== "RA_OFF" && !status.is_synced) return "Đang đồng bộ Dynamic Re-join (is_synced=false)";
-    if (status.fault_mode === "STRICT_RA" && status.active_members.length < 4) {
-      return `STRICT_RA cần đủ 4/4 Node (hiện có ${status.active_members.length}/4)`;
+    if (status.fault_mode === "STRICT_RA" && status.active_members.length < 2) {
+      return `STRICT_RA cần ít nhất 2 Node kết nối (hiện có ${status.active_members.length})`;
     }
     if (status.fault_mode === "FD_LEASE" && status.active_members.length < 3) {
       return "Nhánh thiểu số (< 3/4) — bị khóa PARTITION_BLOCKED";
@@ -473,99 +474,102 @@ export default function App() {
     return null;
   }, [status]);
 
+  const jobResources = useCallback((j: BookingJobRecord) => {
+    return j.resources && j.resources.length > 0 ? j.resources : [j.resource];
+  }, []);
+
+  const formatJobSeats = useCallback(
+    (j: BookingJobRecord, compact = false) => {
+      const list = jobResources(j).map((r) => seatLabelById.get(r.seat_id) ?? `#${r.seat_id}`);
+      if (compact && list.length > 3) {
+        return `${list.slice(0, 2).join("+")}+…(${list.length})`;
+      }
+      return list.join(compact ? "+" : ", ");
+    },
+    [jobResources, seatLabelById]
+  );
+
   async function submitBooking() {
     if (selectedSeats.length === 0 || !status || !selectedShowtimeId || bookingBlockReason || submitBusy) return;
     setSubmitBusy(true);
     setActionNotice(null);
-    const toBook = [...selectedSeats];
+    const toBook = [...selectedSeats].sort((a, b) => a.seat_id - b.seat_id);
+    const seatIds = toBook.map((s) => s.seat_id);
+    const resources = toBook.map((s) => ({ showtime_id: selectedShowtimeId, seat_id: s.seat_id }));
     const cust = customerName.trim() || status.node_label || `Guest N${status.node_id}`;
     const isRaOff = status.fault_mode === "RA_OFF";
     setSelectedSeatIds([]);
 
-    const optimistic: Record<string, BookingJobRecord> = {};
-    const newIds: string[] = [];
-    const pairs = toBook.map((seat) => {
-      // Bug #79: Keep stable idempotency client_request_id for retries of same (showtime, seat, customer)
-      const idemKey = `${selectedShowtimeId}:${seat.seat_id}:${cust}`;
-      let cid = retryIdempotencyKeysRef.current.get(idemKey);
-      if (!cid) {
-        cid = safeUuid();
-        retryIdempotencyKeysRef.current.set(idemKey, cid);
-      }
-      newIds.push(cid);
-      optimistic[cid] = {
-        request_id: cid,
-        resource: { showtime_id: selectedShowtimeId, seat_id: seat.seat_id },
-        customer_name: cust,
-        status: isRaOff ? "PROCESSING" : "QUEUED",
-        epoch: status.epoch,
-        request_ts: null,
-        replies_received: 0,
-        replies_expected: isRaOff ? 0 : status.replies_expected,
-        received_peers: [],
-        pending_peers: isRaOff ? [] : status.active_members.filter((id) => id !== status.node_id)
-      };
-      return { seat, cid, idemKey };
-    });
+    // Keep stable idempotency client_request_id for retries of the exact same atomic seat group (#79)
+    const idemKey = `${selectedShowtimeId}:${seatIds.join(",")}:${cust}`;
+    let cid = retryIdempotencyKeysRef.current.get(idemKey);
+    if (!cid) {
+      cid = safeUuid();
+      retryIdempotencyKeysRef.current.set(idemKey, cid);
+    }
 
-    setJobsMap((prev) => ({ ...prev, ...optimistic }));
-    setJobOrder((prev) => {
-      const dedup = prev.filter((id) => !newIds.includes(id));
-      return [...newIds.reverse(), ...dedup].slice(0, 20);
-    });
-    setFocusedJobId(pairs[0].cid);
+    const optimisticJob: BookingJobRecord = {
+      request_id: cid,
+      resource: resources[0],
+      resources,
+      customer_name: cust,
+      status: isRaOff ? "PROCESSING" : "QUEUED",
+      epoch: status.epoch,
+      request_ts: null,
+      replies_received: 0,
+      replies_expected: isRaOff ? 0 : status.replies_expected,
+      received_peers: [],
+      pending_peers: isRaOff ? [] : status.active_members.filter((id) => id !== status.node_id),
+      tickets: [],
+      taken_seats: []
+    };
 
-    const errors: string[] = [];
+    setJobsMap((prev) => ({ ...prev, [cid]: optimisticJob }));
+    setJobOrder((prev) => [cid, ...prev.filter((id) => id !== cid)].slice(0, 20));
+    setFocusedJobId(cid);
+
     try {
-      await Promise.all(
-        pairs.map(async ({ seat, cid, idemKey }) => {
-          try {
-            const res = await fetchWithTimeout(
-              "/api/bookings",
-              {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  showtime_id: selectedShowtimeId,
-                  seat_id: seat.seat_id,
-                  customer_name: cust,
-                  client_request_id: cid
-                })
-              },
-              6000
-            );
-            if (res.ok) {
-              const data = await res.json();
-              localStorage.setItem(JOB_STORAGE_KEY, data.request_id);
-              retryIdempotencyKeysRef.current.delete(idemKey);
-            } else {
-              const err = await res.json().catch(() => ({ error: `HTTP_${res.status}` }));
-              const code = err.error || `HTTP_${res.status}`;
-              const failStatus: JobStatus =
-                code === "PARTITION_BLOCKED_MINORITY"
-                  ? "PARTITION_BLOCKED"
-                  : code === "NODE_SYNCING_REJOIN"
-                  ? "SYNCING"
-                  : "FAILED";
-              errors.push(`${seat.label}: ${code}`);
-              setJobsMap((prev) => ({
-                ...prev,
-                [cid]: { ...prev[cid], status: failStatus, error_code: code }
-              }));
-            }
-          } catch (e) {
-            const msg = (e as Error)?.name === "AbortError" ? "REQUEST_TIMEOUT" : "NETWORK_ERROR";
-            errors.push(`${seat.label}: ${msg}`);
-            setJobsMap((prev) => ({
-              ...prev,
-              [cid]: { ...prev[cid], status: "FAILED", error_code: msg }
-            }));
-          }
-        })
+      const res = await fetchWithTimeout(
+        "/api/bookings",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            showtime_id: selectedShowtimeId,
+            seat_id: seatIds[0],
+            seat_ids: seatIds,
+            customer_name: cust,
+            client_request_id: cid
+          })
+        },
+        6000
       );
-      if (errors.length > 0) {
-        setActionNotice({ kind: "err", text: `Lỗi gửi yêu cầu: ${errors.join(" • ")}` });
+      if (res.ok) {
+        const data = await res.json();
+        localStorage.setItem(JOB_STORAGE_KEY, data.request_id);
+        retryIdempotencyKeysRef.current.delete(idemKey);
+      } else {
+        const err = await res.json().catch(() => ({ error: `HTTP_${res.status}` }));
+        const code = err.error || `HTTP_${res.status}`;
+        const failStatus: JobStatus =
+          code === "PARTITION_BLOCKED_MINORITY"
+            ? "PARTITION_BLOCKED"
+            : code === "NODE_SYNCING_REJOIN"
+            ? "SYNCING"
+            : "FAILED";
+        setActionNotice({ kind: "err", text: `Lỗi gửi yêu cầu đặt cụm (${toBook.map((s) => s.label).join(", ")}): ${code}` });
+        setJobsMap((prev) => ({
+          ...prev,
+          [cid]: { ...prev[cid], status: failStatus, error_code: code }
+        }));
       }
+    } catch (e) {
+      const msg = (e as Error)?.name === "AbortError" ? "REQUEST_TIMEOUT" : "NETWORK_ERROR";
+      setActionNotice({ kind: "err", text: `Lỗi mạng khi gửi yêu cầu: ${msg}` });
+      setJobsMap((prev) => ({
+        ...prev,
+        [cid]: { ...prev[cid], status: "FAILED", error_code: msg }
+      }));
     } finally {
       setSubmitBusy(false);
     }
@@ -706,6 +710,38 @@ export default function App() {
 
   const otherPeers = [1, 2, 3, 4].filter((p) => p !== (status?.node_id ?? 1));
 
+  // Collect all currently deferred peer requests across all local resources so user sees who we are holding back
+  const deferredEntries = useMemo(() => {
+    if (!status) return [];
+    const out: { peerId: number; seatLabel: string; showtimeId: number }[] = [];
+    for (const r of status.resources) {
+      if (r.deferred_peers.length === 0) continue;
+      const lbl = seatLabelById.get(r.resource.seat_id) ?? `#${r.resource.seat_id}`;
+      for (const pid of r.deferred_peers) {
+        out.push({ peerId: pid, seatLabel: lbl, showtimeId: r.resource.showtime_id });
+      }
+    }
+    return out;
+  }, [status, seatLabelById]);
+
+  const filteredLogs = useMemo(() => {
+    const all = status?.local_ra_logs ?? [];
+    if (logFilter === "ALL") return all;
+    if (logFilter === "RA") {
+      return all.filter((l) =>
+        ["SEND_REQ", "RECV_REPLY", "SEND_REPLY", "DEFER", "RETRY_REQ", "RETRY_REP"].includes(l.kind)
+      );
+    }
+    if (logFilter === "CS") {
+      return all.filter((l) =>
+        ["ENTER_CS", "EXIT_CS", "MANUAL_CS", "SUCCESS", "SEAT_TAKEN", "RA_OFF", "RA_OFF_OK", "RA_ON_OK", "CS_CONFIG"].includes(l.kind)
+      );
+    }
+    return all.filter((l) =>
+      ["BLOCKED", "FD_SUSPECT", "EPOCH_CHG", "JOIN_ACK", "REJOIN_REQ", "SYNCED", "FAULT_DEAD", "FAULT_INJ", "RECOVERED", "FENCING_REJ", "LEASE_EXP"].includes(l.kind)
+    );
+  }, [status?.local_ra_logs, logFilter]);
+
   // Bug #86: Match focused resource (or first non-RELEASED) for complete LocalNodePanel inspection
   const footerResource = useMemo(() => {
     if (!status) return null;
@@ -749,24 +785,40 @@ export default function App() {
     if (!j) {
       return status?.fault_mode === "RA_OFF"
         ? "Chế độ RA_OFF: chọn ghế để ghi thẳng Storage (không qua RA)"
-        : "Chọn 1 hoặc nhiều ghế rồi bấm Đặt vé";
+        : "Chọn 1 ghế hoặc 1 cụm ghế (All-or-Nothing) rồi bấm Đặt vé";
     }
-    const prefix = `[${seatLabelById.get(j.resource.seat_id) ?? `Ghế #${j.resource.seat_id}`}] `;
+    const resList = jobResources(j);
+    const prefix = `[${formatJobSeats(j, true)}] `;
+    const offlinePending = j.pending_peers.filter((p) => {
+      const ph = status?.peer_health.find((x) => x.peer_id === p);
+      return ph && (!ph.reachable || ph.suspected);
+    });
     switch (j.status) {
       case "QUEUED":
         return `${prefix}🕒 Đã vào hàng đợi cục bộ (QUEUED)...`;
       case "WAITING":
         return `${prefix}⏳ Đang xin quyền CS (${j.replies_received}/${j.replies_expected} REPLY)...`;
       case "BLOCKED":
-        return `${prefix}⚠️ BLOCKED (>5s chưa đủ REPLY — vẫn đặt được ghế khác!)`;
+        if (status?.fault_mode === "STRICT_RA") {
+          return offlinePending.length > 0
+            ? `${prefix}🔒 TREO VĨNH VIỄN (RA THƯỜNG) — N${offlinePending.join(",N")} đã sập, thiếu REPLY!`
+            : `${prefix}⏳ BLOCKED (RA THƯỜNG) — Chờ peer thoát CS (nếu peer sập trong CS sẽ treo!)`;
+        }
+        return `${prefix}⏳ FD_LEASE đang chờ Heartbeat FD + Lease TTL → đổi Epoch ≥3/4...`;
       case "PROCESSING":
         return status?.fault_mode === "RA_OFF"
           ? `${prefix}⚡ Đang ghi thẳng Storage (RA_OFF)...`
           : `${prefix}🔓 HELD — Fence #${j.fencing_token ?? 0}${j.lease_remaining_ms != null ? ` • Lease ${(j.lease_remaining_ms / 1000).toFixed(1)}s` : ""}`;
-      case "SUCCESS":
-        return `${prefix}✅ Vé ${j.ticket?.ticket_id.slice(0, 8) ?? ""} đã COMMIT!`;
+      case "SUCCESS": {
+        const tks = j.tickets && j.tickets.length > 0 ? j.tickets : j.ticket ? [j.ticket] : [];
+        return tks.length > 1
+          ? `${prefix}✅ Đã COMMIT cả cụm ${tks.length} ghế thành công!`
+          : `${prefix}✅ Vé ${j.ticket?.ticket_id.slice(0, 8) ?? ""} đã COMMIT!`;
+      }
       case "SEAT_TAKEN":
-        return `${prefix}❌ Ghế đã bán (SEAT_TAKEN)`;
+        return resList.length > 1
+          ? `${prefix}❌ TỪ CHỐI CẢ CỤM (0 ghế đặt) — Đã bị đặt: ${(j.taken_seats ?? []).join(", ") || "có ghế trùng"}`
+          : `${prefix}❌ Ghế đã bán (SEAT_TAKEN)`;
       case "PARTITION_BLOCKED":
         return `${prefix}✂️ Bị chặn an toàn (PARTITION_BLOCKED${j.error_code ? `: ${j.error_code}` : ""})`;
       case "SYNCING":
@@ -937,9 +989,10 @@ export default function App() {
                   );
                   const seatJob = Object.values(jobsMap).find(
                     (j) =>
-                      j.resource.showtime_id === selectedShowtimeId &&
-                      j.resource.seat_id === s.seat_id &&
-                      ["QUEUED", "WAITING", "BLOCKED", "PROCESSING"].includes(j.status)
+                      ["QUEUED", "WAITING", "BLOCKED", "PROCESSING"].includes(j.status) &&
+                      jobResources(j).some(
+                        (r) => r.showtime_id === selectedShowtimeId && r.seat_id === s.seat_id
+                      )
                   );
                   const isMineSold = s.status === "SOLD" && s.ticket?.booked_by_node === status?.node_id;
                   const isSeatHeld = localRes?.state === "HELD" || seatJob?.status === "PROCESSING";
@@ -1062,7 +1115,7 @@ export default function App() {
                 : status?.fault_mode === "RA_OFF"
                 ? `⚡ Đặt ${selectedSeats.length || 1} ghế trực tiếp (RA_OFF — 0 REQUEST)`
                 : selectedSeats.length > 1
-                ? `🎟️ Đặt ${selectedSeats.length} ghế song song (${status?.replies_expected ?? 3} Peer/ghế)`
+                ? `🎟️ Đặt cụm ${selectedSeats.length} ghế nguyên tử (All-or-Nothing • ${status?.replies_expected ?? 3} Peer)`
                 : `🎟️ Xác nhận đặt vé (Gửi REQUEST tới ${status?.replies_expected ?? 3} Peer)`}
             </button>
             {isHeldNow && (
@@ -1077,7 +1130,8 @@ export default function App() {
               {jobOrder.slice(0, 10).map((jid) => {
                 const rec = jobsMap[jid];
                 if (!rec) return null;
-                const lbl = seatLabelById.get(rec.resource.seat_id) ?? `#${rec.resource.seat_id}`;
+                const lbl = formatJobSeats(rec, true);
+                const fullLbl = formatJobSeats(rec, false);
                 const active = job?.request_id === jid;
                 const icon =
                   rec.status === "SUCCESS"
@@ -1108,7 +1162,7 @@ export default function App() {
                     className={`btn ${active ? "primary" : cls}`}
                     style={{ padding: "2px 6px", fontSize: 10 }}
                     onClick={() => setFocusedJobId(jid)}
-                    title={`Xem tiến trình RA của ghế ${lbl} (${rec.status})`}
+                    title={`Xem tiến trình RA của ${fullLbl} (${rec.status})`}
                   >
                     {icon} {lbl} ({rec.replies_received}/{rec.replies_expected})
                   </button>
@@ -1126,6 +1180,45 @@ export default function App() {
                   : `REPLY: ${job?.replies_received ?? 0} / ${job?.replies_expected ?? status?.replies_expected ?? 3}`}
               </span>
             </div>
+
+            {status?.fault_mode !== "RA_OFF" && (() => {
+              const st = job?.status;
+              const s1 = !st ? "" : st === "QUEUED" ? "active" : "done";
+              const s2 =
+                st === "WAITING"
+                  ? "active-warn"
+                  : st === "BLOCKED"
+                  ? status?.fault_mode === "STRICT_RA"
+                    ? "active-err"
+                    : "active-warn"
+                  : st === "PROCESSING" || st === "SUCCESS" || st === "SEAT_TAKEN"
+                  ? "done"
+                  : "";
+              const s3 =
+                st === "PROCESSING"
+                  ? "active"
+                  : st === "SUCCESS" || st === "SEAT_TAKEN"
+                  ? "done"
+                  : "";
+              const s4 = st === "SUCCESS" || st === "SEAT_TAKEN" ? "done" : "";
+              return (
+                <div className="ra-steps mono">
+                  <div className={`ra-step ${s1}`} title="Phát REQUEST mang Lamport Timestamp tới tất cả Peer">
+                    ① REQUEST{job?.request_ts != null ? ` (ts=${job.request_ts})` : ""}
+                  </div>
+                  <div className={`ra-step ${s2}`} title="Thu thập đủ REPLY từ mọi Peer đang hoạt động">
+                    ② REPLY {job ? `${job.replies_received}/${job.replies_expected}` : `0/${status?.replies_expected ?? 3}`}
+                  </div>
+                  <div className={`ra-step ${s3}`} title="Vào vùng găng (HELD) & ghi giao dịch PostgreSQL">
+                    ③ CS HELD{job?.lease_remaining_ms != null ? ` ${(job.lease_remaining_ms / 1000).toFixed(1)}s` : ""}
+                  </div>
+                  <div className={`ra-step ${s4}`} title="Thoát CS và xả REPLY đã hoãn cho các Peer đang đợi">
+                    ④ EXIT &amp; Xả
+                  </div>
+                </div>
+              );
+            })()}
+
             <div className="progress-bg">
               <div
                 className="progress-fill"
@@ -1147,6 +1240,7 @@ export default function App() {
                 }}
               />
             </div>
+
             <div className="peer-grid mono">
               {otherPeers.map((p) => {
                 const ph = status?.peer_health.find((x) => x.peer_id === p);
@@ -1154,6 +1248,24 @@ export default function App() {
                 const got = job?.received_peers.includes(p);
                 const excl = ph ? !ph.in_active_members : false;
                 const suspected = Boolean(ph?.suspected);
+                const peerDeferredSeats = deferredEntries
+                  .filter((d) => d.peerId === p)
+                  .map((d) => d.seatLabel);
+                const batchRes = job ? jobResources(job) : [];
+                let repliedSeatCount = 0;
+                if (job && batchRes.length > 1 && status) {
+                  for (const br of batchRes) {
+                    const rs = status.resources.find(
+                      (x) =>
+                        x.resource.showtime_id === br.showtime_id &&
+                        x.resource.seat_id === br.seat_id &&
+                        x.active_request_id === job.request_id
+                    );
+                    if (rs && !rs.pending_peers.includes(p)) {
+                      repliedSeatCount += 1;
+                    }
+                  }
+                }
                 const cls = !registered
                   ? ""
                   : excl
@@ -1167,30 +1279,86 @@ export default function App() {
                   : focusedPending && status?.fault_mode !== "RA_OFF"
                   ? "wait"
                   : "";
+                const topRight = !registered
+                  ? "—"
+                  : excl
+                  ? "LOẠI"
+                  : suspected
+                  ? "⚠ FD"
+                  : ph && !ph.reachable
+                  ? "OFF"
+                  : ph?.rtt_ms != null
+                  ? `${ph.rtt_ms}ms`
+                  : "OK";
+                const subStatus = !registered
+                  ? "Chưa vào cụm"
+                  : excl
+                  ? `Đã loại (Ep ${status?.epoch ?? "?"})`
+                  : status?.fault_mode === "RA_OFF"
+                  ? "Bỏ qua (RA_OFF)"
+                  : got
+                  ? batchRes.length > 1
+                    ? `✅ Đã REPLY (${batchRes.length}/${batchRes.length})`
+                    : "✅ Đã nhận REPLY"
+                  : focusedPending
+                  ? suspected
+                    ? "⚠ Nghi sập (chờ FD)"
+                    : ph && !ph.reachable
+                    ? "💀 Không trả REPLY"
+                    : batchRes.length > 1
+                    ? `⏳ Chờ REP (${repliedSeatCount}/${batchRes.length})`
+                    : "⏳ Đang chờ REPLY..."
+                  : ph && !ph.reachable
+                  ? "✗ Mất kết nối"
+                  : "🟢 Sẵn sàng";
                 return (
                   <div key={p} className={`peer-chip ${cls}`}>
-                    N{p}{" "}
-                    {!registered
-                      ? "(chưa nối)"
-                      : excl
-                      ? "(loại)"
-                      : got
-                      ? "✓ REP"
-                      : suspected
-                      ? "⚠ SUSPECT"
-                      : ph && !ph.reachable
-                      ? "✗ OFF"
-                      : focusedPending && status?.fault_mode !== "RA_OFF"
-                      ? "⏳ chờ"
-                      : "• OK"}
+                    <div className="peer-chip-top">
+                      <span>N{p}</span>
+                      <span style={{ fontSize: 8.8, opacity: 0.85 }}>{topRight}</span>
+                    </div>
+                    <div className="peer-chip-sub">{subStatus}</div>
+                    {peerDeferredSeats.length > 0 && (
+                      <div className="peer-chip-defer">
+                        ⏸ Hoãn: {peerDeferredSeats.join(",")}
+                      </div>
+                    )}
                   </div>
                 );
               })}
             </div>
+
+            {deferredEntries.length > 0 && (
+              <div className="defer-banner mono">
+                ⏸️ Đang giữ CS — Hoãn REPLY của:{" "}
+                {deferredEntries.map((d) => `N${d.peerId}(${d.seatLabel})`).join(", ")} (tự xả khi thoát CS)
+              </div>
+            )}
           </div>
 
-          <div style={{ fontSize: 10, fontWeight: 800, color: "var(--muted)", textTransform: "uppercase" }}>
-            📜 Log RA / FD / Re-join cục bộ ({status?.local_ra_logs.length ?? 0} dòng)
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            <div style={{ fontSize: 10, fontWeight: 800, color: "var(--muted)", textTransform: "uppercase" }}>
+              📜 Log RA / REPLY / FD cục bộ ({filteredLogs.length}/{status?.local_ra_logs.length ?? 0})
+            </div>
+            <div className="log-filters mono">
+              {(
+                [
+                  ["ALL", "Tất cả"],
+                  ["RA", "REQ/REP"],
+                  ["CS", "CS & Vé"],
+                  ["FD", "FD/Lỗi"]
+                ] as const
+              ).map(([k, lbl]) => (
+                <button
+                  key={k}
+                  type="button"
+                  className={`log-filter-btn ${logFilter === k ? "active" : ""}`}
+                  onClick={() => setLogFilter(k)}
+                >
+                  {lbl}
+                </button>
+              ))}
+            </div>
           </div>
           <div className="log-box mono">
             <div className="log-head">
@@ -1199,7 +1367,7 @@ export default function App() {
               <span>Sự kiện</span>
               <span>Chi tiết</span>
             </div>
-            {(status?.local_ra_logs ?? []).map((l) => (
+            {filteredLogs.map((l) => (
               <div key={l.seq} className="log-row">
                 <span style={{ color: "var(--muted)" }}>+{(l.mono_ms / 1000).toFixed(1)}s</span>
                 <span style={{ color: "var(--accent)", fontWeight: 700 }}>C{l.clock}</span>
@@ -1229,23 +1397,71 @@ export default function App() {
             ))}
           </div>
 
-          {job?.status === "SUCCESS" && job.ticket && (
-            <div style={{ border: "1.5px dashed var(--held)", borderRadius: 8, padding: "6px 10px", background: "rgba(34,197,94,0.12)", flexShrink: 0 }}>
-              <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, color: "var(--held)" }}>
-                <span>🎟️ VÉ ĐIỆN TỬ — {job.ticket.ticket_id.slice(0, 8).toUpperCase()}</span>
-                <span className="mono">PG COMMITTED ✓</span>
+          {job?.status === "BLOCKED" && (
+            <div
+              style={{
+                border: `1.5px dashed ${status?.fault_mode === "STRICT_RA" ? "var(--sold)" : "var(--wanted)"}`,
+                borderRadius: 8,
+                padding: "6px 10px",
+                background: status?.fault_mode === "STRICT_RA" ? "rgba(239,68,68,0.12)" : "rgba(245,158,11,0.12)",
+                flexShrink: 0
+              }}
+            >
+              <div style={{ fontWeight: 800, color: status?.fault_mode === "STRICT_RA" ? "var(--sold)" : "var(--wanted)" }}>
+                {status?.fault_mode === "STRICT_RA"
+                  ? "🔒 RA THƯỜNG (1981) ĐANG TREO CHỜ ĐỦ REPLY (STRICT_RA)"
+                  : "⏳ RA NÂNG CAO (FD_LEASE) ĐANG CHỜ TỰ PHỤC HỒI"}
               </div>
               <div style={{ fontSize: 11 }}>
-                {ticketShowtime?.movie_title ?? `Suất #${job.ticket.showtime_id}`}
-                {ticketShowtime?.starts_at ? ` (${fmtStartTime(ticketShowtime.starts_at)})` : ""} • Ghế{" "}
-                <b>{job.ticket.seat_label}</b> • {job.ticket.customer_name} • {fmtVnd(job.ticket.price_vnd)}
+                {status?.fault_mode === "STRICT_RA"
+                  ? "Thuật toán Ricart–Agrawala nguyên bản KHÔNG có Heartbeat FD, KHÔNG có Lease TTL và KHÔNG tự bỏ Node chết. Nếu 1 máy chết trong CS (HELD), các máy còn lại bắt buộc giữ WANTED an toàn đến khi bấm 'Reset cụm' trên Monitor (hoặc chuyển sang FD_LEASE)."
+                  : "Heartbeat FD (1s) đang phát hiện Node chết → chờ hết CS Lease TTL → đồng thuận đa số ≥3/4 tăng Epoch loại máy chết và gửi lại REQUEST ở Epoch mới để tự mở khóa!"}
               </div>
             </div>
           )}
+          {job?.status === "SUCCESS" && (job.ticket || (job.tickets && job.tickets.length > 0)) && (() => {
+            const committed = job.tickets && job.tickets.length > 0 ? job.tickets : job.ticket ? [job.ticket] : [];
+            const first = committed[0];
+            const totalPrice = committed.reduce((acc, t) => acc + t.price_vnd, 0);
+            return (
+              <div style={{ border: "1.5px dashed var(--held)", borderRadius: 8, padding: "6px 10px", background: "rgba(34,197,94,0.12)", flexShrink: 0 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, color: "var(--held)" }}>
+                  <span>
+                    🎟️ {committed.length > 1 ? `CỤM ${committed.length} VÉ ĐIỆN TỬ` : "VÉ ĐIỆN TỬ"} — {first.ticket_id.slice(0, 8).toUpperCase()}
+                  </span>
+                  <span className="mono">PG COMMITTED ✓</span>
+                </div>
+                <div style={{ fontSize: 11 }}>
+                  {ticketShowtime?.movie_title ?? `Suất #${first.showtime_id}`}
+                  {ticketShowtime?.starts_at ? ` (${fmtStartTime(ticketShowtime.starts_at)})` : ""} • Ghế{" "}
+                  <b>{committed.map((t) => t.seat_label).join(", ")}</b> • {first.customer_name} •{" "}
+                  <b>{fmtVnd(totalPrice)}</b>
+                </div>
+              </div>
+            );
+          })()}
           {job?.status === "SEAT_TAKEN" && (
             <div style={{ border: "1.5px dashed var(--sold)", borderRadius: 8, padding: "6px 10px", background: "rgba(239,68,68,0.12)", flexShrink: 0 }}>
-              <div style={{ fontWeight: 800, color: "var(--sold)" }}>❌ GHẾ ĐÃ BÁN (SEAT_TAKEN)</div>
-              <div style={{ fontSize: 11 }}>Máy khác đã vào CS trước và COMMIT ghế này. Hãy chọn ghế trống khác!</div>
+              <div style={{ fontWeight: 800, color: "var(--sold)" }}>
+                {jobResources(job).length > 1
+                  ? `❌ TỪ CHỐI TOÀN BỘ CỤM ${jobResources(job).length} GHẾ (ALL-OR-NOTHING — 0 GHẾ ĐƯỢC ĐẶT)`
+                  : "❌ GHẾ ĐÃ BÁN (SEAT_TAKEN)"}
+              </div>
+              <div style={{ fontSize: 11 }}>
+                {job.taken_seats && job.taken_seats.length > 0 ? (
+                  <>
+                    Ghế đã bị máy khác đặt trước:{" "}
+                    <b className="mono" style={{ color: "var(--sold)" }}>
+                      {job.taken_seats.join(", ")}
+                    </b>
+                    {jobResources(job).length > 1
+                      ? " — Toàn bộ cụm đã được rollback (không giữ ghế lẻ). Hãy bỏ các ghế đã bán và đặt lại!"
+                      : " — Máy khác đã vào CS trước và COMMIT ghế này. Hãy chọn ghế trống khác!"}
+                  </>
+                ) : (
+                  "Máy khác đã vào CS trước và COMMIT ghế này. Hãy chọn ghế trống khác!"
+                )}
+              </div>
             </div>
           )}
           {job && ["FAILED", "PARTITION_BLOCKED", "SYNCING"].includes(job.status) && (

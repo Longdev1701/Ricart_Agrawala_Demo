@@ -2,25 +2,66 @@ use crate::app::{lock_or_recover, AppState};
 use crate::storage_client::StorageBookError;
 use ra_core::State;
 use serde_json::json;
-use shared::{CsMode, EventKind, FaultMode, JobStatus, ResourceId, StorageBookRequest};
+use shared::{
+    derive_seat_request_id, CsMode, EventKind, FaultMode, JobStatus, ResourceId,
+    StorageBookRequest, TicketDto,
+};
+use std::collections::HashMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::time::sleep;
 use uuid::Uuid;
 
-/// Executes a single booking job asynchronously after `POST /api/bookings` returns 202 Accepted.
-/// Strictly follows 2-layer concurrency: acquires `local_gate[resource]` ONLY inside this worker,
-/// never holds `EngineState` lock across `.await`.
+fn format_resources_short(resources: &[ResourceId]) -> String {
+    if resources.is_empty() {
+        return "—".into();
+    }
+    if resources.len() == 1 {
+        return format!("{}:{}", resources[0].showtime_id, resources[0].seat_id);
+    }
+    let showtime_id = resources[0].showtime_id;
+    let ids: Vec<String> = resources.iter().map(|r| r.seat_id.to_string()).collect();
+    format!("{}:[{}]", showtime_id, ids.join(","))
+}
+
+/// Executes a single-seat or atomic multi-seat group booking job asynchronously after
+/// `POST /api/bookings` returns 202 Accepted.
+/// Strictly follows 2-layer concurrency:
+///  1. Acquires `local_gate[r]` in strictly ascending `(showtime_id, seat_id)` order ONLY inside this worker.
+///  2. Never holds `EngineState` lock across `.await`.
+///  3. Uses deadlock-free batch RA (`begin_batch` -> `try_enter_batch` -> atomic PG commit -> `finish_batch`).
 pub async fn run_booking_job(
     state: Arc<AppState>,
     request_id: Uuid,
-    resource: ResourceId,
+    mut resources: Vec<ResourceId>,
     customer_name: String,
 ) {
+    resources.sort();
+    resources.dedup();
+    if resources.is_empty() {
+        update_job_terminal(
+            &state,
+            request_id,
+            JobStatus::Failed,
+            None,
+            Vec::new(),
+            Vec::new(),
+            Some("EMPTY_SEAT_GROUP".into()),
+        );
+        return;
+    }
+
+    let primary_resource = resources[0];
+    let res_label = format_resources_short(&resources);
     let my_fault_gen = state.fault_gen.load(Ordering::SeqCst);
-    let gate = state.local_gate(resource);
-    let _guard = gate.lock().await;
+
+    // Acquire local_gates in strict ascending order so concurrent local batch jobs never deadlock
+    let mut _guards = Vec::with_capacity(resources.len());
+    for &res in &resources {
+        let gate = state.local_gate(res);
+        _guards.push(gate.lock_owned().await);
+    }
 
     if state.fault_gen.load(Ordering::SeqCst) != my_fault_gen || state.fault.read().await.is_dead()
     {
@@ -29,6 +70,8 @@ pub async fn run_booking_job(
             request_id,
             JobStatus::Failed,
             None,
+            Vec::new(),
+            Vec::new(),
             Some("NODE_FAULT_DEAD".into()),
         );
         return;
@@ -60,35 +103,17 @@ pub async fn run_booking_job(
             current_clk,
             "RA_OFF",
             format!(
-                "⚡ Tắt RA (0 REQ / 0 REP) → gọi thẳng Storage /internal/storage/sandbox-book ({}:{})",
-                resource.showtime_id, resource.seat_id
+                "⚡ Tắt RA (0 REQ / 0 REP) → gọi thẳng Storage /internal/storage/sandbox-book ({res_label})"
             ),
         );
         let hold_ms = state.demo_cfg.read().await.cs_hold_ms.max(250);
-        let sreq = shared::StorageSandboxRequest {
-            attempt_id: request_id,
-            run_id: run_id.clone(),
-            mode: "RA_OFF".into(),
-            showtime_id: resource.showtime_id,
-            seat_id: resource.seat_id,
-            node_id: state.node_id(),
-            read_delay_ms: hold_ms,
-            use_read_barrier: false,
-            expected_participants: None,
-        };
-        // Fetch real seat label & showtime price from Laptop 5 so RA_OFF tickets aren't hardcoded (#69)
-        let seat_label = state
+        let seat_labels: HashMap<i64, String> = state
             .storage
-            .list_seats(resource.showtime_id)
+            .list_seats(primary_resource.showtime_id)
             .await
             .ok()
-            .and_then(|seats| {
-                seats
-                    .into_iter()
-                    .find(|s| s.seat_id == resource.seat_id)
-                    .map(|s| s.label)
-            })
-            .unwrap_or_else(|| format!("Ghế #{}", resource.seat_id));
+            .map(|seats| seats.into_iter().map(|s| (s.seat_id, s.label)).collect())
+            .unwrap_or_default();
         let price_vnd = state
             .storage
             .list_showtimes(None)
@@ -96,76 +121,125 @@ pub async fn run_booking_job(
             .ok()
             .and_then(|sts| {
                 sts.into_iter()
-                    .find(|st| st.id == resource.showtime_id)
+                    .find(|st| st.id == primary_resource.showtime_id)
                     .map(|st| st.price_vnd)
             })
             .unwrap_or(85000);
 
-        match state.storage.sandbox_book(&sreq).await {
-            Ok(resp) if resp.outcome == "SUCCESS" => {
-                let ticket = shared::TicketDto {
-                    ticket_id: resp.attempt_id,
-                    request_id,
-                    showtime_id: resource.showtime_id,
-                    seat_id: resource.seat_id,
-                    seat_label,
-                    booked_by_node: state.node_id(),
-                    customer_name: format!("{customer_name} (RA_OFF)"),
-                    price_vnd,
-                    created_at: chrono::Utc::now(),
-                };
-                state.telemetry.emit(
-                    run_id,
-                    current_epoch,
-                    current_clk,
-                    EventKind::BookingSuccess,
-                    Some(resource),
-                    Some(request_id),
-                    None,
-                    None,
-                    json!({ "mode": "RA_OFF", "sandbox": true }),
-                );
-                state.push_local_log(
-                    current_clk,
-                    "SUCCESS",
-                    format!(
-                        "⚡ RA_OFF ghi trực tiếp vào sandbox_attempts ({}:{}) — KHÔNG khóa CS!",
-                        resource.showtime_id, resource.seat_id
-                    ),
-                );
-                update_job_terminal(&state, request_id, JobStatus::Success, Some(ticket), None);
+        let mut tickets = Vec::new();
+        let mut taken_seats = Vec::new();
+        let mut first_err = None;
+
+        for (idx, &res) in resources.iter().enumerate() {
+            let attempt_id = derive_seat_request_id(request_id, idx, res.seat_id);
+            let sreq = shared::StorageSandboxRequest {
+                attempt_id,
+                run_id: run_id.clone(),
+                mode: "RA_OFF".into(),
+                showtime_id: res.showtime_id,
+                seat_id: res.seat_id,
+                node_id: state.node_id(),
+                read_delay_ms: if idx == 0 { hold_ms } else { 0 },
+                use_read_barrier: false,
+                expected_participants: None,
+            };
+            let label = seat_labels
+                .get(&res.seat_id)
+                .cloned()
+                .unwrap_or_else(|| format!("Ghế #{}", res.seat_id));
+            match state.storage.sandbox_book(&sreq).await {
+                Ok(resp) if resp.outcome == "SUCCESS" => {
+                    tickets.push(TicketDto {
+                        ticket_id: resp.attempt_id,
+                        request_id: attempt_id,
+                        showtime_id: res.showtime_id,
+                        seat_id: res.seat_id,
+                        seat_label: label,
+                        booked_by_node: state.node_id(),
+                        customer_name: format!("{customer_name} (RA_OFF)"),
+                        price_vnd,
+                        created_at: chrono::Utc::now(),
+                    });
+                }
+                Ok(_) => {
+                    taken_seats.push(label);
+                }
+                Err(e) => {
+                    first_err = Some(e);
+                    break;
+                }
             }
-            Ok(_) => {
-                state.telemetry.emit(
-                    run_id,
-                    current_epoch,
-                    current_clk,
-                    EventKind::BookingRejected,
-                    Some(resource),
-                    Some(request_id),
-                    None,
-                    None,
-                    json!({ "mode": "RA_OFF", "reason": "SEAT_TAKEN" }),
-                );
-                update_job_terminal(
-                    &state,
-                    request_id,
-                    JobStatus::SeatTaken,
-                    None,
-                    Some("SEAT_TAKEN".into()),
-                );
-            }
-            Err(e) => {
-                update_job_terminal(&state, request_id, JobStatus::Failed, None, Some(e));
-            }
+        }
+
+        if let Some(e) = first_err {
+            update_job_terminal(
+                &state,
+                request_id,
+                JobStatus::Failed,
+                None,
+                Vec::new(),
+                taken_seats,
+                Some(e),
+            );
+        } else if !tickets.is_empty() {
+            state.telemetry.emit(
+                run_id,
+                current_epoch,
+                current_clk,
+                EventKind::BookingSuccess,
+                Some(primary_resource),
+                Some(request_id),
+                None,
+                None,
+                json!({ "mode": "RA_OFF", "sandbox": true, "seat_count": tickets.len() }),
+            );
+            state.push_local_log(
+                current_clk,
+                "SUCCESS",
+                format!(
+                    "⚡ RA_OFF ghi trực tiếp {} vé vào sandbox_attempts ({res_label}) — KHÔNG khóa CS!",
+                    tickets.len()
+                ),
+            );
+            let first = tickets.first().cloned();
+            update_job_terminal(
+                &state,
+                request_id,
+                JobStatus::Success,
+                first,
+                tickets,
+                taken_seats,
+                None,
+            );
+        } else {
+            state.telemetry.emit(
+                run_id,
+                current_epoch,
+                current_clk,
+                EventKind::BookingRejected,
+                Some(primary_resource),
+                Some(request_id),
+                None,
+                None,
+                json!({ "mode": "RA_OFF", "reason": "SEAT_TAKEN", "taken_seats": taken_seats }),
+            );
+            update_job_terminal(
+                &state,
+                request_id,
+                JobStatus::SeatTaken,
+                None,
+                Vec::new(),
+                taken_seats,
+                Some("SEAT_TAKEN".into()),
+            );
         }
         return;
     }
 
-    // 1. Transition RELEASED -> WANTED atomically under short EngineState lock
+    // 1. Transition RELEASED -> WANTED across ALL seats in the group atomically with ONE request_ts
     let begin_result = {
         let mut eng = lock_or_recover(&state.engine);
-        eng.begin(resource, request_id)
+        eng.begin_batch(&resources, request_id)
     };
 
     let (request_ts, actions) = match begin_result {
@@ -176,7 +250,15 @@ pub async fn run_booking_job(
                 ra_core::RaError::NotSynced => JobStatus::Syncing,
                 _ => JobStatus::Failed,
             };
-            update_job_terminal(&state, request_id, status, None, Some(format!("{err}")));
+            update_job_terminal(
+                &state,
+                request_id,
+                status,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(format!("{err}")),
+            );
             return;
         }
     };
@@ -189,21 +271,38 @@ pub async fn run_booking_job(
             j.updated_at = chrono::Utc::now();
         }
     }
-    state.sync_job_from_engine(request_id, resource);
+    state.sync_job_from_engine_batch(request_id, &resources);
+    let (target_peers_str, expected_cnt) = {
+        let jobs = lock_or_recover(&state.jobs);
+        jobs.get(&request_id)
+            .map(|j| {
+                let peers_s = j
+                    .pending_peers
+                    .iter()
+                    .map(|id| format!("N{id}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                (peers_s, j.replies_expected)
+            })
+            .unwrap_or_else(|| ("...".into(), 0))
+    };
     state.push_local_log(
         request_ts,
         "SEND_REQ",
         format!(
-            "Phát REQUEST(ts={}, N{}) cho {}:{}",
-            request_ts,
+            "N{} ──▶ [{}] | REQUEST(ts={}) cho #{} ({} ghế, cần {}/{} REPLY)",
             state.node_id(),
-            resource.showtime_id,
-            resource.seat_id
+            target_peers_str,
+            request_ts,
+            res_label,
+            resources.len(),
+            expected_cnt,
+            expected_cnt
         ),
     );
     state.dispatch_actions(run_id.clone(), actions);
 
-    // 2. Wait for all active peers' REPLYs AND atomically enter CS under the SAME engine lock (#17, #28)
+    // 2. Wait for ALL active peers' REPLYs on EVERY seat in the batch, then enter CS atomically (#17, #28)
     let notifier_guard = state.acquire_ready_notifier(request_id);
     let wait_started = Instant::now();
     let mut marked_blocked = false;
@@ -230,36 +329,37 @@ pub async fn run_booking_job(
             if eng.run_id != run_id {
                 WaitOutcome::SessionChanged
             } else if dead_or_gen_changed {
-                let acts = eng.cancel_wanted(resource, request_id).unwrap_or_default();
+                let acts = eng.cancel_wanted_batch(&resources, request_id);
                 WaitOutcome::Abort(JobStatus::Failed, "NODE_FAULT_DEAD", acts)
             } else if eng.membership.mode == FaultMode::FdLease
                 && (!eng.membership.has_majority(state.node_id()) || !live_quorum)
             {
-                let acts = eng.cancel_wanted(resource, request_id).unwrap_or_default();
+                let acts = eng.cancel_wanted_batch(&resources, request_id);
                 WaitOutcome::Abort(
                     JobStatus::PartitionBlocked,
                     "PARTITION_BLOCKED_MINORITY",
                     acts,
                 )
             } else if !eng.membership.is_synced {
-                let acts = eng.cancel_wanted(resource, request_id).unwrap_or_default();
+                let acts = eng.cancel_wanted_batch(&resources, request_id);
                 WaitOutcome::Abort(JobStatus::Syncing, "NODE_SYNCING_REJOIN", acts)
             } else {
-                let active_matches = eng
-                    .resources
-                    .get(&resource)
-                    .and_then(|r| r.active.as_ref())
-                    .map(|a| a.id == request_id)
-                    .unwrap_or(false);
-                if !active_matches {
+                let all_active_match = resources.iter().all(|res| {
+                    eng.resources
+                        .get(res)
+                        .and_then(|r| r.active.as_ref())
+                        .map(|a| a.id == request_id)
+                        .unwrap_or(false)
+                });
+                if !all_active_match {
                     WaitOutcome::Abort(JobStatus::Failed, "ABORTED_WAIT", Vec::new())
                 } else {
-                    // Atomic check + try_enter inside the SAME EngineState lock (#17)!
-                    match eng.try_enter(resource, request_id) {
+                    // Atomic batch check + try_enter_batch inside the SAME EngineState lock (zero hold-and-wait deadlock!)
+                    match eng.try_enter_batch(&resources, request_id) {
                         Ok((token, acts)) => WaitOutcome::Entered(token, acts),
                         Err(ra_core::RaError::NotReadyToEnter) => WaitOutcome::StillWaiting,
                         Err(_) => {
-                            let acts = eng.cancel_wanted(resource, request_id).unwrap_or_default();
+                            let acts = eng.cancel_wanted_batch(&resources, request_id);
                             WaitOutcome::Abort(JobStatus::Failed, "ENTER_CS_ERR", acts)
                         }
                     }
@@ -269,7 +369,7 @@ pub async fn run_booking_job(
 
         match outcome {
             WaitOutcome::Entered(token, acts) => {
-                state.sync_job_from_engine(request_id, resource);
+                state.sync_job_from_engine_batch(request_id, &resources);
                 break (token, acts);
             }
             WaitOutcome::SessionChanged => return,
@@ -277,17 +377,28 @@ pub async fn run_booking_job(
                 if !cancel_acts.is_empty() {
                     state.dispatch_actions(run_id.clone(), cancel_acts);
                 }
-                update_job_terminal(&state, request_id, term, None, Some(code.into()));
+                update_job_terminal(
+                    &state,
+                    request_id,
+                    term,
+                    None,
+                    Vec::new(),
+                    Vec::new(),
+                    Some(code.into()),
+                );
                 return;
             }
-            WaitOutcome::StillWaiting => {}
+            WaitOutcome::StillWaiting => {
+                // Keep UI reply/epoch progress fresh after Epoch Changes in FD_LEASE!
+                state.sync_job_from_engine_batch(request_id, &resources);
+            }
         }
 
         if !marked_blocked && wait_started.elapsed() >= Duration::from_secs(5) {
             marked_blocked = true;
-            let (clk, ep) = {
+            let (clk, ep, mode_now) = {
                 let eng = lock_or_recover(&state.engine);
-                (eng.clock.value(), eng.membership.epoch)
+                (eng.clock.value(), eng.membership.epoch, eng.membership.mode)
             };
             {
                 let mut jobs = lock_or_recover(&state.jobs);
@@ -296,31 +407,37 @@ pub async fn run_booking_job(
                     j.updated_at = chrono::Utc::now();
                 }
             }
-            state.push_local_log(
-                clk,
-                "BLOCKED",
+            let block_msg = if mode_now == FaultMode::StrictRa {
                 format!(
-                    "Quá 5s chưa đủ REPLY cho {}:{} — vẫn giữ WANTED an toàn",
-                    resource.showtime_id, resource.seat_id
-                ),
-            );
+                    "🔒 STRICT_RA: Quá 5s chưa đủ REPLY cho {res_label} — RA 1981 KHÔNG có Heartbeat FD/Epoch nên giữ WANTED & treo vĩnh viễn nếu peer sập trong CS!"
+                )
+            } else {
+                format!(
+                    "⏳ FD_LEASE: Quá 5s chưa đủ REPLY cho {res_label} — giữ WANTED; nếu peer sập, Heartbeat FD sẽ chờ hết Lease TTL & đổi Epoch ≥3/4 để tự gỡ treo!"
+                )
+            };
+            state.push_local_log(clk, "BLOCKED", block_msg);
             state.telemetry.emit(
                 run_id.clone(),
                 ep,
                 clk,
                 EventKind::WaitTimeout,
-                Some(resource),
+                Some(primary_resource),
                 Some(request_id),
                 None,
                 None,
-                json!({ "waited_ms": wait_started.elapsed().as_millis() as u64 }),
+                json!({
+                    "waited_ms": wait_started.elapsed().as_millis() as u64,
+                    "fault_mode": mode_now,
+                    "seat_count": resources.len()
+                }),
             );
         }
 
         let _ = tokio::time::timeout(Duration::from_millis(500), notified).await;
     };
 
-    // 3. We are now HELD inside Critical Section!
+    // 3. We are now HELD inside Critical Section for ALL seats in the group!
     drop(notifier_guard);
     state.dispatch_actions(run_id.clone(), enter_actions);
 
@@ -332,7 +449,10 @@ pub async fn run_booking_job(
     let lease_deadline = Instant::now() + Duration::from_millis(demo_cfg.lease_ttl_ms);
 
     if fault_mode == FaultMode::FdLease {
-        lock_or_recover(&state.cs_deadlines).insert(resource, lease_deadline);
+        let mut dls = lock_or_recover(&state.cs_deadlines);
+        for &res in &resources {
+            dls.insert(res, lease_deadline);
+        }
     }
 
     {
@@ -348,17 +468,28 @@ pub async fn run_booking_job(
             j.updated_at = chrono::Utc::now();
         }
     }
+    let expected_now = {
+        let jobs = lock_or_recover(&state.jobs);
+        jobs.get(&request_id)
+            .map(|j| (j.replies_received, j.replies_expected))
+            .unwrap_or((0, 0))
+    };
     state.push_local_log(
         clk_enter,
         "ENTER_CS",
         format!(
-            "HELD {}:{} (Fence #{}, mode={:?})",
-            resource.showtime_id, resource.seat_id, fencing_token, demo_cfg.cs_mode
+            "ĐỦ {}/{} REPLY → VÀO VÙNG GĂNG (HELD) #{} ({} ghế, Fence #{}, mode={:?})",
+            expected_now.0,
+            expected_now.1,
+            res_label,
+            resources.len(),
+            fencing_token,
+            demo_cfg.cs_mode
         ),
     );
 
-    // 4. Optional configurable CS Hold using watch::Receiver<bool> (zero lost wakeup #18)
-    let mut manual_rx = state.register_manual_cs_release(resource);
+    // 4. Optional configurable CS Hold using shared watch::Receiver<bool> (zero lost wakeup #18)
+    let mut manual_rx = state.register_manual_cs_release_batch(&resources);
 
     let wait_manual_release = async {
         while !*manual_rx.borrow_and_update() {
@@ -394,8 +525,8 @@ pub async fn run_booking_job(
                 clk_enter,
                 "MANUAL_CS",
                 format!(
-                    "MANUAL_HOLD {}:{} — đang giữ CS, chờ bấm 'Commit & Thoát CS'",
-                    resource.showtime_id, resource.seat_id
+                    "MANUAL_HOLD {res_label} — đang giữ CS ({} ghế), chờ bấm 'Commit & Thoát CS'",
+                    resources.len()
                 ),
             );
             if fault_mode == FaultMode::FdLease {
@@ -411,21 +542,23 @@ pub async fn run_booking_job(
         }
     };
 
-    state.remove_manual_cs_release(resource);
+    state.remove_manual_cs_release_batch(&resources);
 
     // Abort if session was reset OR node died / fault_gen bumped while holding CS (#11, #21)
     if state.current_run_id() != run_id {
-        lock_or_recover(&state.cs_deadlines).remove(&resource);
+        clear_cs_deadlines(&state, &resources);
         return;
     }
     if state.fault_gen.load(Ordering::SeqCst) != my_fault_gen || state.fault.read().await.is_dead()
     {
-        lock_or_recover(&state.cs_deadlines).remove(&resource);
+        clear_cs_deadlines(&state, &resources);
         update_job_terminal(
             &state,
             request_id,
             JobStatus::Failed,
             None,
+            Vec::new(),
+            Vec::new(),
             Some("NODE_FAULT_DEAD".into()),
         );
         return;
@@ -436,11 +569,10 @@ pub async fn run_booking_job(
     if fault_mode == FaultMode::FdLease
         && (lease_expired_during_hold || remaining_lease < Duration::from_millis(50))
     {
-        lock_or_recover(&state.cs_deadlines).remove(&resource);
+        clear_cs_deadlines(&state, &resources);
         let acts = {
             let mut eng = lock_or_recover(&state.engine);
-            eng.abort_held_on_lease_expired(resource, request_id)
-                .unwrap_or_default()
+            eng.abort_held_batch_on_lease_expired(&resources, request_id)
         };
         state.dispatch_actions(run_id, acts);
         update_job_terminal(
@@ -448,32 +580,36 @@ pub async fn run_booking_job(
             request_id,
             JobStatus::Failed,
             None,
+            Vec::new(),
+            Vec::new(),
             Some("CS_LEASE_EXPIRED".into()),
         );
         state.push_local_log(
             clk_enter,
             "LEASE_EXP",
             format!(
-                "Hết CS Lease ({}ms) cho {}:{} → dừng ghi DB & trả quyền CS",
-                demo_cfg.lease_ttl_ms, resource.showtime_id, resource.seat_id
+                "Hết CS Lease ({}ms) cho {res_label} → dừng ghi DB & trả quyền CS",
+                demo_cfg.lease_ttl_ms
             ),
         );
         return;
     }
 
-    // 5. Perform booking transaction through Laptop 5 Stateless Storage Gateway (ONLY while HELD!)
+    // 5. Perform ONE atomic all-or-nothing booking transaction through Laptop 5 Storage Gateway (ONLY while HELD!)
     let storage_timeout = if fault_mode == FaultMode::FdLease {
         remaining_lease
     } else {
         Duration::from_secs(5)
     };
 
+    let seat_ids: Vec<i64> = resources.iter().map(|r| r.seat_id).collect();
     let book_req = StorageBookRequest {
         run_id: run_id.clone(),
         node_id: state.node_id(),
         request_id,
-        showtime_id: resource.showtime_id,
-        seat_id: resource.seat_id,
+        showtime_id: primary_resource.showtime_id,
+        seat_id: primary_resource.seat_id,
+        seat_ids,
         customer_name,
         fault_mode,
         epoch,
@@ -482,7 +618,7 @@ pub async fn run_booking_job(
     };
 
     let storage_res = state.storage.book_in_cs(&book_req, storage_timeout).await;
-    lock_or_recover(&state.cs_deadlines).remove(&resource);
+    clear_cs_deadlines(&state, &resources);
 
     if state.current_run_id() != run_id {
         return;
@@ -494,6 +630,8 @@ pub async fn run_booking_job(
             request_id,
             JobStatus::Failed,
             None,
+            Vec::new(),
+            Vec::new(),
             Some("NODE_FAULT_DEAD".into()),
         );
         return;
@@ -508,17 +646,27 @@ pub async fn run_booking_job(
         Ok(resp) => {
             match resp.outcome.as_str() {
                 "SUCCESS" => {
+                    let tickets = if !resp.tickets.is_empty() {
+                        resp.tickets
+                    } else {
+                        resp.ticket.clone().into_iter().collect()
+                    };
+                    let primary_ticket = resp.ticket.or_else(|| tickets.first().cloned());
+                    let seat_names: Vec<String> =
+                        tickets.iter().map(|t| t.seat_label.clone()).collect();
                     state.telemetry.emit(
                         run_id.clone(),
                         ep_after,
                         clk_after,
                         EventKind::BookingSuccess,
-                        Some(resource),
+                        Some(primary_resource),
                         Some(request_id),
                         None,
                         None,
                         json!({
-                            "ticket_id": resp.ticket.as_ref().map(|t| t.ticket_id),
+                            "ticket_id": primary_ticket.as_ref().map(|t| t.ticket_id),
+                            "seats": seat_names,
+                            "seat_count": tickets.len(),
                             "fencing_token": fencing_token
                         }),
                     );
@@ -526,37 +674,63 @@ pub async fn run_booking_job(
                         clk_after,
                         "SUCCESS",
                         format!(
-                            "Storage :8090 COMMIT thành công {}:{} (Fence #{})",
-                            resource.showtime_id, resource.seat_id, fencing_token
+                            "Storage :8090 COMMIT thành công {} ghế [{}] (Fence #{})",
+                            tickets.len(),
+                            seat_names.join(", "),
+                            fencing_token
                         ),
                     );
-                    update_job_terminal(&state, request_id, JobStatus::Success, resp.ticket, None);
+                    update_job_terminal(
+                        &state,
+                        request_id,
+                        JobStatus::Success,
+                        primary_ticket,
+                        tickets,
+                        Vec::new(),
+                        None,
+                    );
                 }
                 "SEAT_TAKEN" => {
+                    let taken_display = if resp.taken_seats.is_empty() {
+                        res_label.clone()
+                    } else {
+                        resp.taken_seats.join(", ")
+                    };
                     state.telemetry.emit(
                         run_id.clone(),
                         ep_after,
                         clk_after,
                         EventKind::BookingRejected,
-                        Some(resource),
+                        Some(primary_resource),
                         Some(request_id),
                         None,
                         None,
-                        json!({ "reason": "SEAT_TAKEN" }),
+                        json!({
+                            "reason": "SEAT_TAKEN",
+                            "taken_seats": resp.taken_seats,
+                            "group_size": resources.len()
+                        }),
                     );
                     state.push_local_log(
                         clk_after,
                         "SEAT_TAKEN",
-                        format!(
-                            "Ghế {}:{} đã có chủ trong PG",
-                            resource.showtime_id, resource.seat_id
-                        ),
+                        if resources.len() > 1 {
+                            format!(
+                                "Từ chối toàn bộ cụm {} ghế (0 ghế đặt) — ghế đã bị đặt: {}",
+                                resources.len(),
+                                taken_display
+                            )
+                        } else {
+                            format!("Ghế {taken_display} đã có chủ trong PG")
+                        },
                     );
                     update_job_terminal(
                         &state,
                         request_id,
                         JobStatus::SeatTaken,
                         None,
+                        Vec::new(),
+                        resp.taken_seats,
                         Some("SEAT_TAKEN".into()),
                     );
                 }
@@ -566,7 +740,7 @@ pub async fn run_booking_job(
                         ep_after,
                         clk_after,
                         EventKind::FencingRejected,
-                        Some(resource),
+                        Some(primary_resource),
                         Some(request_id),
                         None,
                         None,
@@ -582,6 +756,8 @@ pub async fn run_booking_job(
                         request_id,
                         JobStatus::Failed,
                         None,
+                        Vec::new(),
+                        Vec::new(),
                         Some("FENCING_REJECTED".into()),
                     );
                 }
@@ -591,7 +767,7 @@ pub async fn run_booking_job(
                         ep_after,
                         clk_after,
                         EventKind::BookingError,
-                        Some(resource),
+                        Some(primary_resource),
                         Some(request_id),
                         None,
                         None,
@@ -602,28 +778,45 @@ pub async fn run_booking_job(
                         request_id,
                         JobStatus::Failed,
                         None,
+                        Vec::new(),
+                        Vec::new(),
                         resp.error_code.or(Some("STORAGE_ERROR".into())),
                     );
                 }
             }
 
-            // 6. Outcome is determined -> EXIT CS & flush deferred REPLYs!
+            // 6. Outcome is determined -> EXIT CS across ALL seats in the group & flush deferred REPLYs!
             let finish_actions = {
                 let mut eng = lock_or_recover(&state.engine);
-                if eng.resources.get(&resource).map(|r| r.current_state()) == Some(State::Held) {
-                    eng.finish(resource, request_id).unwrap_or_default()
+                if resources
+                    .iter()
+                    .any(|r| eng.resources.get(r).map(|rs| rs.current_state()) == Some(State::Held))
+                {
+                    eng.finish_batch(&resources, request_id)
                 } else {
                     Vec::new()
                 }
             };
-            state.push_local_log(
-                clk_after,
-                "EXIT_CS",
-                format!(
-                    "Thoát CS {}:{} và xả deferred REPLY",
-                    resource.showtime_id, resource.seat_id
-                ),
-            );
+            let mut flushed_peers: Vec<shared::NodeId> = finish_actions
+                .iter()
+                .filter_map(|a| match a {
+                    ra_core::Action::SendReply { reply, .. } => Some(reply.receiver_id),
+                    _ => None,
+                })
+                .collect();
+            flushed_peers.sort();
+            flushed_peers.dedup();
+            let exit_msg = if flushed_peers.is_empty() {
+                format!("Thoát CS #{res_label} (không có máy nào đang bị hoãn REPLY)")
+            } else {
+                let peer_list = flushed_peers
+                    .iter()
+                    .map(|id| format!("N{id}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                format!("Thoát CS #{res_label} → Xả deferred REPLY tới: [{peer_list}]")
+            };
+            state.push_local_log(clk_after, "EXIT_CS", exit_msg);
             state.dispatch_actions(run_id, finish_actions);
         }
         Err(StorageBookError::PreBeginUnavailable(err_code)) => {
@@ -634,20 +827,24 @@ pub async fn run_booking_job(
                 ep_after,
                 clk_after,
                 EventKind::BookingError,
-                Some(resource),
+                Some(primary_resource),
                 Some(request_id),
                 None,
                 None,
                 json!({ "error_code": err_code, "pre_begin": true }),
             );
-            update_job_terminal(&state, request_id, JobStatus::Failed, None, Some(err_code));
+            update_job_terminal(
+                &state,
+                request_id,
+                JobStatus::Failed,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(err_code),
+            );
             let finish_actions = {
                 let mut eng = lock_or_recover(&state.engine);
-                if eng.resources.get(&resource).map(|r| r.current_state()) == Some(State::Held) {
-                    eng.finish(resource, request_id).unwrap_or_default()
-                } else {
-                    Vec::new()
-                }
+                eng.finish_batch(&resources, request_id)
             };
             state.dispatch_actions(run_id, finish_actions);
         }
@@ -660,13 +857,21 @@ pub async fn run_booking_job(
                 ep_after,
                 clk_after,
                 EventKind::BookingError,
-                Some(resource),
+                Some(primary_resource),
                 Some(request_id),
                 None,
                 None,
                 json!({ "error_code": err_code, "uncertain_outcome": true }),
             );
-            update_job_terminal(&state, request_id, JobStatus::Failed, None, Some(err_code));
+            update_job_terminal(
+                &state,
+                request_id,
+                JobStatus::Failed,
+                None,
+                Vec::new(),
+                Vec::new(),
+                Some(err_code),
+            );
             if fault_mode == FaultMode::FdLease {
                 let wait_rem = lease_deadline.saturating_duration_since(Instant::now());
                 if !wait_rem.is_zero() {
@@ -675,8 +880,7 @@ pub async fn run_booking_job(
                 if state.current_run_id() == run_id {
                     let finish_actions = {
                         let mut eng = lock_or_recover(&state.engine);
-                        eng.abort_held_on_lease_expired(resource, request_id)
-                            .unwrap_or_default()
+                        eng.abort_held_batch_on_lease_expired(&resources, request_id)
                     };
                     state.dispatch_actions(run_id, finish_actions);
                 }
@@ -685,17 +889,28 @@ pub async fn run_booking_job(
     }
 }
 
+fn clear_cs_deadlines(state: &AppState, resources: &[ResourceId]) {
+    let mut dls = lock_or_recover(&state.cs_deadlines);
+    for res in resources {
+        dls.remove(res);
+    }
+}
+
 fn update_job_terminal(
     state: &AppState,
     request_id: Uuid,
     status: JobStatus,
-    ticket: Option<shared::TicketDto>,
+    ticket: Option<TicketDto>,
+    tickets: Vec<TicketDto>,
+    taken_seats: Vec<String>,
     error_code: Option<String>,
 ) {
     let mut jobs = lock_or_recover(&state.jobs);
     if let Some(j) = jobs.get_mut(&request_id) {
         j.status = status;
         j.ticket = ticket;
+        j.tickets = tickets;
+        j.taken_seats = taken_seats;
         j.error_code = error_code;
         j.lease_remaining_ms = None;
         j.updated_at = chrono::Utc::now();

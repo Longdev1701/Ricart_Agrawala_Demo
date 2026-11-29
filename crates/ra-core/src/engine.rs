@@ -100,7 +100,9 @@ impl RaEngine {
         match self.membership.mode {
             FaultMode::RaOff => return false,
             FaultMode::StrictRa => {
-                if self.membership.active_members.len() < 4 {
+                // STRICT_RA works for any fixed connected cluster N >= 2 (4/4 in full LAN demo,
+                // never allowing 0/0 standalone CS) and strictly requires ALL (N - 1) REPLYs.
+                if self.membership.active_members.len() < 2 {
                     return false;
                 }
             }
@@ -115,7 +117,7 @@ impl RaEngine {
         }
         let expected_peers = self.membership.other_active_peers(self.self_id);
         let min_peers = match self.membership.mode {
-            FaultMode::StrictRa => 3,
+            FaultMode::StrictRa => 1,
             FaultMode::FdLease => MAJORITY_QUORUM - 1,
             FaultMode::RaOff => return false,
         };
@@ -132,6 +134,21 @@ impl RaEngine {
         resource: ResourceId,
         request_id: Uuid,
     ) -> Result<(u64, Vec<Action>), RaError> {
+        self.begin_batch(&[resource], request_id)
+    }
+
+    /// Atomic multi-seat ("đặt 1 cụm ghế") RA request:
+    /// - Uses ONE single Lamport timestamp `(request_ts, self_id)` across all seats in the group
+    ///   so overlapping groups obey strict global total order with ZERO deadlock!
+    /// - Disjoint seat groups remain 100% independent and enter CS concurrently.
+    pub fn begin_batch(
+        &mut self,
+        resources: &[ResourceId],
+        request_id: Uuid,
+    ) -> Result<(u64, Vec<Action>), RaError> {
+        if resources.is_empty() {
+            return Err(RaError::InvalidEnvelope("empty resource batch"));
+        }
         if self.membership.mode == FaultMode::RaOff {
             return Err(RaError::RaDisabled);
         }
@@ -149,7 +166,7 @@ impl RaEngine {
                 }
             }
             FaultMode::StrictRa => {
-                if self.membership.active_members.len() < 4 {
+                if self.membership.active_members.len() < 2 {
                     return Err(RaError::InsufficientPeers);
                 }
             }
@@ -160,64 +177,73 @@ impl RaEngine {
             return Err(RaError::InsufficientPeers);
         }
 
-        if let Some(res) = self.resources.get(&resource) {
-            if res.current_state() != State::Released {
-                return Err(RaError::ResourceBusy);
+        let mut sorted_res: Vec<ResourceId> = resources.to_vec();
+        sorted_res.sort_unstable();
+        sorted_res.dedup();
+
+        // Check ALL resources in the group are currently RELEASED before mutating anything!
+        for &resource in &sorted_res {
+            if let Some(res) = self.resources.get(&resource) {
+                if res.current_state() != State::Released {
+                    return Err(RaError::ResourceBusy);
+                }
             }
         }
 
-        // Single logical broadcast event: clock increments ONCE and is shared by all peers & retries.
+        // Single logical broadcast event: clock increments ONCE and is shared by all seats, peers & retries.
         let request_ts = self.clock.try_tick().map_err(|_| RaError::ClockOverflow)?;
         let epoch = self.membership.epoch;
+        let mut actions = Vec::with_capacity(sorted_res.len() * (peers.len() + 1));
 
-        let mut pending = HashSet::with_capacity(peers.len());
-        let mut message_ids = HashMap::with_capacity(peers.len());
-        let mut actions = Vec::with_capacity(peers.len() + 1);
+        for resource in sorted_res {
+            let mut pending = HashSet::with_capacity(peers.len());
+            let mut message_ids = HashMap::with_capacity(peers.len());
 
-        actions.push(Action::EmitEvent {
-            kind: EventKind::RequestCreated,
-            resource: Some(resource),
-            request_id: Some(request_id),
-            peer_id: None,
-            message_id: None,
-            clock: request_ts,
-            epoch,
-            data: json!({
-                "request_ts": request_ts,
-                "expected_replies": peers.len(),
-            }),
-        });
-
-        for peer_id in peers {
-            let msg_id = Uuid::new_v4();
-            pending.insert(peer_id);
-            message_ids.insert(peer_id, msg_id);
-            actions.push(Action::SendRequest(RaRequest {
-                version: PROTOCOL_VERSION,
-                run_id: self.run_id.clone(),
-                epoch,
-                message_id: msg_id,
-                msg_type: "REQUEST".to_string(),
-                sender_id: self.self_id,
-                receiver_id: peer_id,
-                resource,
-                request_id,
-                request_ts,
+            actions.push(Action::EmitEvent {
+                kind: EventKind::RequestCreated,
+                resource: Some(resource),
+                request_id: Some(request_id),
+                peer_id: None,
+                message_id: None,
                 clock: request_ts,
-            }));
-        }
+                epoch,
+                data: json!({
+                    "request_ts": request_ts,
+                    "expected_replies": peers.len(),
+                }),
+            });
 
-        let res = self.resources.entry(resource).or_default();
-        res.state = Some(State::Wanted);
-        res.active = Some(ActiveRequest {
-            id: request_id,
-            ts: request_ts,
-            origin_epoch: epoch,
-            epoch,
-            message_ids,
-            pending,
-            received: HashSet::new(),
-        });
+            for &peer_id in &peers {
+                let msg_id = Uuid::new_v4();
+                pending.insert(peer_id);
+                message_ids.insert(peer_id, msg_id);
+                actions.push(Action::SendRequest(RaRequest {
+                    version: PROTOCOL_VERSION,
+                    run_id: self.run_id.clone(),
+                    epoch,
+                    message_id: msg_id,
+                    msg_type: "REQUEST".to_string(),
+                    sender_id: self.self_id,
+                    receiver_id: peer_id,
+                    resource,
+                    request_id,
+                    request_ts,
+                    clock: request_ts,
+                }));
+            }
+
+            let res = self.resources.entry(resource).or_default();
+            res.state = Some(State::Wanted);
+            res.active = Some(ActiveRequest {
+                id: request_id,
+                ts: request_ts,
+                origin_epoch: epoch,
+                epoch,
+                message_ids,
+                pending,
+                received: HashSet::new(),
+            });
+        }
 
         Ok((request_ts, actions))
     }
@@ -513,7 +539,25 @@ impl RaEngine {
         resource: ResourceId,
         request_id: Uuid,
     ) -> Result<(i64, Vec<Action>), RaError> {
-        let active_ts = {
+        self.try_enter_batch(&[resource], request_id)
+    }
+
+    /// Transitions ALL resources in a seat group from `WANTED -> HELD` atomically ONLY when
+    /// EVERY resource in the group has received ALL required `REPLY`s (zero hold-and-wait deadlock!).
+    pub fn try_enter_batch(
+        &mut self,
+        resources: &[ResourceId],
+        request_id: Uuid,
+    ) -> Result<(i64, Vec<Action>), RaError> {
+        if resources.is_empty() {
+            return Err(RaError::NotReadyToEnter);
+        }
+        let mut sorted_res: Vec<ResourceId> = resources.to_vec();
+        sorted_res.sort_unstable();
+        sorted_res.dedup();
+
+        let mut active_ts: Option<u64> = None;
+        for &resource in &sorted_res {
             let Some(res) = self.resources.get(&resource) else {
                 return Err(RaError::NotReadyToEnter);
             };
@@ -526,20 +570,20 @@ impl RaEngine {
             if active.id != request_id || !self.can_enter_cs_active(active) {
                 return Err(RaError::NotReadyToEnter);
             }
-            active.ts
-        };
+            active_ts = Some(active.ts);
+        }
 
+        let ts = active_ts.ok_or(RaError::NotReadyToEnter)?;
         let epoch = self.membership.epoch;
-        let fencing_token = try_compute_fencing_token(epoch, active_ts, self.self_id)
+        let fencing_token = try_compute_fencing_token(epoch, ts, self.self_id)
             .map_err(|_| RaError::ClockOverflow)?;
         let clk = self.clock.try_tick().map_err(|_| RaError::ClockOverflow)?;
 
-        let res = self.resources.get_mut(&resource).expect("checked");
-        res.state = Some(State::Held);
-
-        Ok((
-            fencing_token,
-            vec![Action::EmitEvent {
+        let mut actions = Vec::with_capacity(sorted_res.len());
+        for resource in sorted_res {
+            let res = self.resources.get_mut(&resource).expect("checked");
+            res.state = Some(State::Held);
+            actions.push(Action::EmitEvent {
                 kind: EventKind::EnterCs,
                 resource: Some(resource),
                 request_id: Some(request_id),
@@ -547,9 +591,52 @@ impl RaEngine {
                 message_id: None,
                 clock: clk,
                 epoch,
-                data: json!({ "fencing_token": fencing_token, "request_ts": active_ts }),
-            }],
-        ))
+                data: json!({ "fencing_token": fencing_token, "request_ts": ts }),
+            });
+        }
+
+        Ok((fencing_token, actions))
+    }
+
+    /// Cancels ALL `WANTED` resources in a batch and flushes deferred REPLYs.
+    pub fn cancel_wanted_batch(
+        &mut self,
+        resources: &[ResourceId],
+        request_id: Uuid,
+    ) -> Vec<Action> {
+        let mut all = Vec::new();
+        for &r in resources {
+            if let Ok(acts) = self.cancel_wanted(r, request_id) {
+                all.extend(acts);
+            }
+        }
+        all
+    }
+
+    /// Releases ALL `HELD` resources in a batch (`EXIT_CS`) and flushes deferred REPLYs.
+    pub fn finish_batch(&mut self, resources: &[ResourceId], request_id: Uuid) -> Vec<Action> {
+        let mut all = Vec::new();
+        for &r in resources {
+            if let Ok(acts) = self.finish(r, request_id) {
+                all.extend(acts);
+            }
+        }
+        all
+    }
+
+    /// Releases ALL `HELD` resources in a batch on `FD_LEASE` expiration (`LEASE_EXPIRED`).
+    pub fn abort_held_batch_on_lease_expired(
+        &mut self,
+        resources: &[ResourceId],
+        request_id: Uuid,
+    ) -> Vec<Action> {
+        let mut all = Vec::new();
+        for &r in resources {
+            if let Ok(acts) = self.abort_held_on_lease_expired(r, request_id) {
+                all.extend(acts);
+            }
+        }
+        all
     }
 
     /// Cancels a `WANTED` request (e.g., on partition block, timeout, or reset), transitions
@@ -1922,5 +2009,171 @@ mod tests {
 
         assert_eq!(completed.len(), 3);
         assert!(completed.contains(&1) && completed.contains(&2) && completed.contains(&4));
+    }
+
+    #[test]
+    fn batch_ra_disjoint_groups_enter_concurrently_and_overlapping_groups_serialize() {
+        let g1 = [ResourceId::new(101, 1), ResourceId::new(101, 2)]; // N1: {A01, A02}
+        let g2 = [ResourceId::new(101, 2), ResourceId::new(101, 3)]; // N2: {A02, A03} (overlaps A02)
+        let g3 = [ResourceId::new(101, 9), ResourceId::new(101, 10)]; // N3: {B01, B02} (disjoint!)
+
+        let mut nodes: HashMap<NodeId, RaEngine> = all_four()
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    RaEngine::new(id, "batch-1".into(), FaultMode::StrictRa, all_four()),
+                )
+            })
+            .collect();
+
+        let id1 = Uuid::new_v4();
+        let id2 = Uuid::new_v4();
+        let id3 = Uuid::new_v4();
+        let (_, a1) = nodes.get_mut(&1).unwrap().begin_batch(&g1, id1).unwrap();
+        let (_, a2) = nodes.get_mut(&2).unwrap().begin_batch(&g2, id2).unwrap();
+        let (_, a3) = nodes.get_mut(&3).unwrap().begin_batch(&g3, id3).unwrap();
+
+        let mut reqs: VecDeque<RaRequest> = VecDeque::new();
+        let mut reps: VecDeque<RaReply> = VecDeque::new();
+        for a in a1.into_iter().chain(a2).chain(a3) {
+            if let Action::SendRequest(r) = a {
+                reqs.push_back(r);
+            }
+        }
+
+        while let Some(r) = reqs.pop_front() {
+            for a in nodes
+                .get_mut(&r.receiver_id)
+                .unwrap()
+                .on_request(&r)
+                .unwrap()
+            {
+                if let Action::SendReply { reply, .. } = a {
+                    reps.push_back(reply);
+                }
+            }
+        }
+        while let Some(rep) = reps.pop_front() {
+            nodes
+                .get_mut(&rep.receiver_id)
+                .unwrap()
+                .on_reply(&rep)
+                .unwrap();
+        }
+
+        // Disjoint N1 ({A01,A02}) AND N3 ({B01,B02}) MUST both enter CS concurrently!
+        assert!(nodes.get_mut(&1).unwrap().try_enter_batch(&g1, id1).is_ok());
+        assert!(nodes.get_mut(&3).unwrap().try_enter_batch(&g3, id3).is_ok());
+        // Overlapping N2 ({A02,A03}) MUST be blocked while N1 holds A02!
+        assert_eq!(
+            nodes
+                .get_mut(&2)
+                .unwrap()
+                .try_enter_batch(&g2, id2)
+                .unwrap_err(),
+            RaError::NotReadyToEnter
+        );
+
+        // Once N1 exits its batch, deferred REPLY for A02 unblocks N2 cleanly!
+        let fin1 = nodes.get_mut(&1).unwrap().finish_batch(&g1, id1);
+        for a in fin1 {
+            if let Action::SendReply { reply, .. } = a {
+                nodes
+                    .get_mut(&reply.receiver_id)
+                    .unwrap()
+                    .on_reply(&reply)
+                    .unwrap();
+            }
+        }
+        assert!(nodes.get_mut(&2).unwrap().try_enter_batch(&g2, id2).is_ok());
+    }
+
+    #[test]
+    fn strict_ra_hangs_forever_when_cs_holder_crashes_unlike_fd_lease() {
+        let seat = ResourceId::new(101, 5);
+        let mut strict_nodes: HashMap<NodeId, RaEngine> = all_four()
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    RaEngine::new(id, "strict-hang".into(), FaultMode::StrictRa, all_four()),
+                )
+            })
+            .collect();
+
+        // N2 enters CS (HELD) in STRICT_RA
+        let req2 = Uuid::new_v4();
+        let (_, acts2) = strict_nodes.get_mut(&2).unwrap().begin(seat, req2).unwrap();
+        for a in acts2 {
+            if let Action::SendRequest(r) = a {
+                for ra in strict_nodes
+                    .get_mut(&r.receiver_id)
+                    .unwrap()
+                    .on_request(&r)
+                    .unwrap()
+                {
+                    if let Action::SendReply { reply, .. } = ra {
+                        strict_nodes
+                            .get_mut(&reply.receiver_id)
+                            .unwrap()
+                            .on_reply(&reply)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        strict_nodes
+            .get_mut(&2)
+            .unwrap()
+            .try_enter(seat, req2)
+            .unwrap();
+
+        // N1 requests the same seat while N2 is HELD -> N2 defers N1, then N2 CRASHES!
+        let req1 = Uuid::new_v4();
+        let (_, acts1) = strict_nodes.get_mut(&1).unwrap().begin(seat, req1).unwrap();
+        for a in acts1 {
+            if let Action::SendRequest(r) = a {
+                for ra in strict_nodes
+                    .get_mut(&r.receiver_id)
+                    .unwrap()
+                    .on_request(&r)
+                    .unwrap()
+                {
+                    if let Action::SendReply { reply, .. } = ra {
+                        strict_nodes
+                            .get_mut(&reply.receiver_id)
+                            .unwrap()
+                            .on_reply(&reply)
+                            .unwrap();
+                    }
+                }
+            }
+        }
+        strict_nodes.get_mut(&2).unwrap().simulate_crash_ram_loss();
+
+        // STRICT_RA MUST stay permanently blocked (cannot change epoch, cannot enter CS with 2/3 replies!)
+        let m2: BTreeSet<NodeId> = [1, 3, 4].into_iter().collect();
+        assert!(strict_nodes
+            .get_mut(&1)
+            .unwrap()
+            .apply_epoch_change(2, m2.clone(), m2, "ignored in STRICT_RA")
+            .is_empty());
+        assert_eq!(
+            strict_nodes
+                .get_mut(&1)
+                .unwrap()
+                .try_enter(seat, req1)
+                .unwrap_err(),
+            RaError::NotReadyToEnter
+        );
+        assert_eq!(
+            strict_nodes
+                .get_mut(&1)
+                .unwrap()
+                .handle_peer_join(2)
+                .unwrap_err(),
+            RaError::InvalidMode
+        );
     }
 }

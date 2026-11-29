@@ -220,7 +220,11 @@ pub struct StorageBookRequest {
     pub node_id: NodeId,
     pub request_id: Uuid,
     pub showtime_id: i64,
+    #[serde(default)]
     pub seat_id: i64,
+    /// Optional atomic seat group; if empty, Storage Gateway uses `[seat_id]`.
+    #[serde(default)]
+    pub seat_ids: Vec<i64>,
     pub customer_name: String,
     pub fault_mode: FaultMode,
     pub epoch: u64,
@@ -228,10 +232,33 @@ pub struct StorageBookRequest {
     pub fencing_token: i64,
 }
 
+impl StorageBookRequest {
+    pub fn resolved_seat_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = if !self.seat_ids.is_empty() {
+            self.seat_ids.clone()
+        } else if self.seat_id > 0 {
+            vec![self.seat_id]
+        } else {
+            Vec::new()
+        };
+        if ids.iter().any(|&s| s <= 0) {
+            return Vec::new();
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StorageBookResponse {
     pub outcome: String, // "SUCCESS" | "SEAT_TAKEN" | "FENCING_REJECTED" | "ERROR"
     pub ticket: Option<TicketDto>,
+    #[serde(default)]
+    pub tickets: Vec<TicketDto>,
+    /// Exact seat labels already taken when atomic group booking is rejected.
+    #[serde(default)]
+    pub taken_seats: Vec<String>,
     pub error_code: Option<String>,
 }
 

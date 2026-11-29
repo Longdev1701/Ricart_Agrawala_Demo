@@ -390,6 +390,7 @@ async fn propose_epoch_exclusion(state: &Arc<AppState>, suspected_peer: NodeId, 
             (eng.run_id.clone(), acts)
         };
         if !actions.is_empty() {
+            state.cached_epoch.store(proposed_epoch, Ordering::Relaxed);
             state.push_local_log(
                 clk,
                 "EPOCH_CHG",

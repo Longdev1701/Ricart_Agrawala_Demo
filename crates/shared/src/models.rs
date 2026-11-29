@@ -63,14 +63,52 @@ pub fn compute_fencing_token(epoch: u64, request_ts: u64, node_id: NodeId) -> i6
 
 /// Deterministic lightweight hash for checking client_request_id idempotency (409 Conflict).
 pub fn compute_booking_payload_hash(showtime_id: i64, seat_id: i64, customer_name: &str) -> String {
+    compute_booking_payload_hash_batch(showtime_id, &[seat_id], customer_name)
+}
+
+/// Deterministic FNV-1a payload hash for an atomic multi-seat group booking.
+pub fn compute_booking_payload_hash_batch(
+    showtime_id: i64,
+    seat_ids: &[i64],
+    customer_name: &str,
+) -> String {
+    let mut sorted: Vec<i64> = seat_ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let seats_str = sorted
+        .iter()
+        .map(|s| s.to_string())
+        .collect::<Vec<_>>()
+        .join(",");
     let norm = customer_name.trim().to_lowercase();
-    let input = format!("{}:{}:{}", showtime_id, seat_id, norm);
+    let input = format!("{}:{}:{}", showtime_id, seats_str, norm);
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for b in input.as_bytes() {
         h ^= u64::from(*b);
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
     format!("{:016x}", h)
+}
+
+/// Derives a deterministic per-seat `request_id` for multi-seat atomic PostgreSQL inserts
+/// (preserving the exact `base_request_id` for index 0 so single-seat lookup & idempotency
+/// remain 100% compatible with `bookings.request_id UNIQUE`).
+pub fn derive_seat_request_id(base_request_id: Uuid, seat_idx: usize, seat_id: i64) -> Uuid {
+    if seat_idx == 0 {
+        return base_request_id;
+    }
+    let mut b = *base_request_id.as_bytes();
+    let mix = (seat_id as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((seat_idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+    let m = mix.to_be_bytes();
+    for i in 0..8 {
+        b[i] ^= m[i];
+        b[i + 8] ^= m[7 - i].rotate_left(3);
+    }
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(b)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -234,9 +272,32 @@ pub struct LiveSeatMapResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateBookingRequest {
     pub showtime_id: i64,
+    #[serde(default)]
     pub seat_id: i64,
+    /// Optional atomic group of seats ("đặt 1 cụm ghế" — All-or-Nothing).
+    #[serde(default)]
+    pub seat_ids: Vec<i64>,
     pub customer_name: String,
     pub client_request_id: Option<Uuid>,
+}
+
+impl CreateBookingRequest {
+    /// Returns deduplicated, ascending-sorted positive seat IDs for this booking request.
+    pub fn resolved_seat_ids(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = if !self.seat_ids.is_empty() {
+            self.seat_ids.clone()
+        } else if self.seat_id > 0 {
+            vec![self.seat_id]
+        } else {
+            Vec::new()
+        };
+        if ids.iter().any(|&s| s <= 0) {
+            return Vec::new();
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -244,6 +305,8 @@ pub struct CreateBookingAccepted {
     pub request_id: Uuid,
     pub status: JobStatus,
     pub resource: ResourceId,
+    #[serde(default)]
+    pub resources: Vec<ResourceId>,
     #[serde(default)]
     pub node_id: NodeId,
 }
@@ -254,6 +317,8 @@ pub struct BookingJobRecord {
     #[serde(default, skip_serializing)]
     pub payload_hash: String,
     pub resource: ResourceId,
+    #[serde(default)]
+    pub resources: Vec<ResourceId>,
     pub customer_name: String,
     pub status: JobStatus,
     pub epoch: u64,
@@ -265,6 +330,12 @@ pub struct BookingJobRecord {
     pub fencing_token: Option<i64>,
     pub lease_remaining_ms: Option<u64>,
     pub ticket: Option<TicketDto>,
+    /// All tickets committed atomically when booking a multi-seat group.
+    #[serde(default)]
+    pub tickets: Vec<TicketDto>,
+    /// Exact seat labels already booked when an atomic group is rejected as SEAT_TAKEN.
+    #[serde(default)]
+    pub taken_seats: Vec<String>,
     pub error_code: Option<String>,
     pub updated_at: DateTime<Utc>,
 }

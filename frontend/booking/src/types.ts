@@ -50,6 +50,7 @@ export interface SeatDto {
 export interface BookingJobRecord {
   request_id: string;
   resource: { showtime_id: number; seat_id: number };
+  resources?: { showtime_id: number; seat_id: number }[];
   customer_name: string;
   status: JobStatus;
   epoch: number;
@@ -61,6 +62,8 @@ export interface BookingJobRecord {
   fencing_token?: number | null;
   lease_remaining_ms?: number | null;
   ticket?: TicketDto | null;
+  tickets?: TicketDto[];
+  taken_seats?: string[];
   error_code?: string | null;
   updated_at?: string;
 }

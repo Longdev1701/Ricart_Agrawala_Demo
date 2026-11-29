@@ -12,7 +12,7 @@ use ra_core::{Action, RaError, State as RaState};
 use serde::Deserialize;
 use serde_json::json;
 use shared::{
-    compute_booking_payload_hash, validate_internal_envelope, BookingJobRecord,
+    compute_booking_payload_hash_batch, validate_internal_envelope, BookingJobRecord,
     ClusterConnectRequest, ClusterRegisterRequest, ClusterRegisterResponse,
     ClusterSyncPeersRequest, CreateBookingAccepted, CreateBookingRequest, CsConfigRequest,
     DemoResetRequest, EpochCommit, EpochPropose, EpochProposeAck, EventKind, FaultKind, FaultMode,
@@ -144,7 +144,12 @@ pub async fn create_booking(
         )
             .into_response();
     }
-    if req.customer_name.trim().is_empty() || req.showtime_id <= 0 || req.seat_id <= 0 {
+    let seat_ids = req.resolved_seat_ids();
+    if req.customer_name.trim().is_empty()
+        || req.showtime_id <= 0
+        || seat_ids.is_empty()
+        || seat_ids.len() > 20
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "INVALID_BOOKING_INPUT" })),
@@ -168,8 +173,12 @@ pub async fn create_booking(
 
     let request_id = req.client_request_id.unwrap_or_else(Uuid::new_v4);
     let payload_hash =
-        compute_booking_payload_hash(req.showtime_id, req.seat_id, &req.customer_name);
-    let resource = ResourceId::new(req.showtime_id, req.seat_id);
+        compute_booking_payload_hash_batch(req.showtime_id, &seat_ids, &req.customer_name);
+    let resources: Vec<ResourceId> = seat_ids
+        .iter()
+        .map(|&sid| ResourceId::new(req.showtime_id, sid))
+        .collect();
+    let resource = resources[0];
     let self_id = state.node_id();
 
     let (epoch, expected_replies, is_synced, has_majority, member_count, mode) = {
@@ -191,7 +200,7 @@ pub async fn create_booking(
         )
             .into_response();
     }
-    if mode == FaultMode::StrictRa && member_count < 4 {
+    if mode == FaultMode::StrictRa && member_count < 2 {
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "CLUSTER_INCOMPLETE_STRICT_RA" })),
@@ -224,6 +233,11 @@ pub async fn create_booking(
                     node_id: self_id,
                     status: existing.status,
                     resource: existing.resource,
+                    resources: if existing.resources.is_empty() {
+                        vec![existing.resource]
+                    } else {
+                        existing.resources.clone()
+                    },
                 }),
             )
                 .into_response();
@@ -276,6 +290,7 @@ pub async fn create_booking(
             request_id,
             payload_hash,
             resource,
+            resources: resources.clone(),
             customer_name: req.customer_name.trim().to_string(),
             status: JobStatus::Queued,
             epoch,
@@ -291,6 +306,8 @@ pub async fn create_booking(
             fencing_token: None,
             lease_remaining_ms: None,
             ticket: None,
+            tickets: Vec::new(),
+            taken_seats: Vec::new(),
             error_code: None,
             updated_at: chrono::Utc::now(),
         };
@@ -299,8 +316,9 @@ pub async fn create_booking(
 
     let st = Arc::clone(&state);
     let cust = req.customer_name.trim().to_string();
+    let resources_for_job = resources.clone();
     tokio::spawn(async move {
-        run_booking_job(st, request_id, resource, cust).await;
+        run_booking_job(st, request_id, resources_for_job, cust).await;
     });
 
     (
@@ -310,6 +328,7 @@ pub async fn create_booking(
             node_id: self_id,
             status: JobStatus::Queued,
             resource,
+            resources,
         }),
     )
         .into_response()
@@ -650,10 +669,28 @@ pub async fn internal_ra_request(
             .into_response();
     }
 
-    let (result, run_id, clk) = {
+    let (result, run_id, clk, local_state_desc, deferred_peers) = {
         let mut eng = lock_or_recover(&state.engine);
+        let state_desc = match eng.resources.get(&req.resource) {
+            Some(rs) => match rs.current_state() {
+                RaState::Held => "HELD (đang trong CS)".to_string(),
+                RaState::Wanted => {
+                    let own_ts = rs.active.as_ref().map(|a| a.ts).unwrap_or(0);
+                    format!("WANTED(ts={own_ts}, N{})", eng.self_id)
+                }
+                RaState::Released => "RELEASED".to_string(),
+            },
+            None => "RELEASED".to_string(),
+        };
         let res = eng.on_request(&req);
-        (res, eng.run_id.clone(), eng.clock.value())
+        let mut def: Vec<NodeId> = eng
+            .resources
+            .get(&req.resource)
+            .map(|rs| rs.deferred.values().map(|d| d.sender).collect())
+            .unwrap_or_default();
+        def.sort();
+        def.dedup();
+        (res, eng.run_id.clone(), eng.clock.value(), state_desc, def)
     };
     match result {
         Ok(actions) => {
@@ -688,15 +725,22 @@ pub async fn internal_ra_request(
             });
             // Bug #64: Only log "SEND_REPLY" when an actual new SendReply action is produced!
             if deferred {
+                let def_list = deferred_peers
+                    .iter()
+                    .map(|id| format!("N{id}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
                 state.push_local_log(
                     clk,
                     "DEFER",
                     format!(
-                        "Hoãn REPLY cho N{} (ts={}, {}:{})",
-                        req.sender_id,
+                        "Nhận REQUEST(ts={}) từ N{} (#{}:{}) → đang {} → HOÃN REPLY [Hàng hoãn: {}]",
                         req.request_ts,
+                        req.sender_id,
                         req.resource.showtime_id,
-                        req.resource.seat_id
+                        req.resource.seat_id,
+                        local_state_desc,
+                        def_list
                     ),
                 );
             } else if sent_new_reply {
@@ -704,8 +748,13 @@ pub async fn internal_ra_request(
                     clk,
                     "SEND_REPLY",
                     format!(
-                        "Nhận REQUEST từ N{}(ts={}) → trả REPLY ngay",
-                        req.sender_id, req.request_ts
+                        "Nhận REQUEST(ts={}) từ N{} (#{}:{}) → đang {} → TRẢ REPLY NGAY ──▶ N{}",
+                        req.request_ts,
+                        req.sender_id,
+                        req.resource.showtime_id,
+                        req.resource.seat_id,
+                        local_state_desc,
+                        req.sender_id
                     ),
                 );
             }
@@ -752,29 +801,10 @@ pub async fn internal_ra_reply(
             .into_response();
     }
 
-    let self_id = state.node_id();
-    let (result, snap, run_id, clk) = {
+    let (result, run_id, clk) = {
         let mut eng = lock_or_recover(&state.engine);
         let res = eng.on_reply(&reply);
-        let snap = eng
-            .resources
-            .get(&reply.resource)
-            .and_then(|r| r.active.as_ref())
-            .filter(|a| a.id == reply.request_id)
-            .map(|a| {
-                let mut pending: Vec<NodeId> = a.pending.iter().copied().collect();
-                pending.sort();
-                let mut received: Vec<NodeId> = a.received.iter().copied().collect();
-                received.sort();
-                (
-                    a.epoch,
-                    a.ts,
-                    received,
-                    pending,
-                    eng.membership.expected_replies(self_id),
-                )
-            });
-        (res, snap, eng.run_id.clone(), eng.clock.value())
+        (res, eng.run_id.clone(), eng.clock.value())
     };
     match result {
         Ok(actions) => {
@@ -783,24 +813,57 @@ pub async fn internal_ra_reply(
                 p.suspected = false;
             }
             if !actions.is_empty() {
-                if let Some((epoch, ts, received, pending, expected)) = snap {
-                    let mut jobs = lock_or_recover(&state.jobs);
-                    if let Some(job) = jobs.get_mut(&reply.request_id) {
-                        job.epoch = epoch;
-                        job.request_ts = Some(ts);
-                        job.replies_received = received.len();
-                        job.replies_expected = expected;
-                        job.received_peers = received;
-                        job.pending_peers = pending;
-                        job.updated_at = chrono::Utc::now();
-                    }
-                }
+                let job_resources = {
+                    let jobs = lock_or_recover(&state.jobs);
+                    jobs.get(&reply.request_id)
+                        .map(|j| {
+                            if j.resources.is_empty() {
+                                vec![j.resource]
+                            } else {
+                                j.resources.clone()
+                            }
+                        })
+                        .unwrap_or_else(|| vec![reply.resource])
+                };
+                state.sync_job_from_engine_batch(reply.request_id, &job_resources);
+                let progress_text = {
+                    let jobs = lock_or_recover(&state.jobs);
+                    jobs.get(&reply.request_id).map(|j| {
+                        let got_str = j
+                            .received_peers
+                            .iter()
+                            .map(|id| format!("N{id}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        let wait_str = j
+                            .pending_peers
+                            .iter()
+                            .map(|id| format!("N{id}"))
+                            .collect::<Vec<_>>()
+                            .join(",");
+                        if j.pending_peers.is_empty() {
+                            format!(
+                                "Tiến độ: {}/{} REPLY (✓[{}]) → ĐỦ PHIẾU VÀO CS!",
+                                j.replies_received, j.replies_expected, got_str
+                            )
+                        } else {
+                            format!(
+                                "Tiến độ: {}/{} REPLY (✓[{}] • ⏳[{}])",
+                                j.replies_received, j.replies_expected, got_str, wait_str
+                            )
+                        }
+                    })
+                };
                 state.push_local_log(
                     clk,
                     "RECV_REPLY",
                     format!(
-                        "Nhận REPLY từ N{} cho {}:{} [clk={}]",
-                        reply.sender_id, reply.resource.showtime_id, reply.resource.seat_id, clk
+                        "N{} ──▶ N{} (#{}:{}) | {}",
+                        reply.sender_id,
+                        state.node_id(),
+                        reply.resource.showtime_id,
+                        reply.resource.seat_id,
+                        progress_text.unwrap_or_else(|| format!("clk={clk}"))
                     ),
                 );
                 state.dispatch_actions(run_id, actions);
@@ -1037,6 +1100,9 @@ pub async fn internal_fd_epoch_commit(
     };
 
     if !actions.is_empty() {
+        state
+            .cached_epoch
+            .store(commit.committed_epoch, Ordering::Relaxed);
         state.push_local_log(
             clk,
             "EPOCH_CHG",
@@ -1187,6 +1253,7 @@ pub async fn internal_fd_join_ack(
         p.suspected = false;
     }
     if became_synced {
+        state.cached_epoch.store(ep, Ordering::Relaxed);
         state.push_local_log(
             clk,
             "SYNCED",
@@ -1438,10 +1505,12 @@ pub async fn internal_test_start(
 
     // Bug #57 & #70: Accept both spec-compliant nested `booking` object AND flat fields,
     // returning 400 Bad Request if showtime_id/seat_id are missing or invalid (no hardcoded 101/5!).
-    let (showtime_id, seat_id, customer, client_request_id) = if let Some(b) = req.booking {
+    let (showtime_id, seat_id, seat_ids, customer, client_request_id) = if let Some(b) = req.booking
+    {
         (
             b.showtime_id,
             b.seat_id,
+            vec![b.seat_id],
             b.customer_name,
             b.client_request_id.or_else(|| Some(Uuid::new_v4())),
         )
@@ -1456,6 +1525,7 @@ pub async fn internal_test_start(
         (
             sh,
             st,
+            vec![st],
             req.customer_name
                 .unwrap_or_else(|| format!("Guest N{}", state.node_id())),
             Some(Uuid::new_v4()),
@@ -1464,6 +1534,7 @@ pub async fn internal_test_start(
     let booking = CreateBookingRequest {
         showtime_id,
         seat_id,
+        seat_ids,
         customer_name: customer,
         client_request_id,
     };

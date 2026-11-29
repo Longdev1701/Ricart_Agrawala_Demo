@@ -163,6 +163,13 @@ async fn main() {
         "Distributed Cinema Booking Node {} listening on {} (mode={:?}, run_id={})",
         node_id, bind_addr, fault_mode, run_id
     );
+    println!("================================================================================");
+    println!(" 🎬 DISTRIBUTED CINEMA — NODE TERMINAL LOG (RICART-AGRAWALA REALTIME)");
+    println!(" Định dạng: [ +giây | Node | Epoch | Lamport Clock ] SỰ KIỆN    │ CHI TIẾT");
+    println!(
+        " Chú thích: 📤 SEND_REQ  ✅ RECV_REPLY  📨 SEND_REPLY  ⏸️ DEFER  🔓 ENTER_CS  🚪 EXIT_CS"
+    );
+    println!("================================================================================");
 
     let shutdown = Arc::clone(&state.shutdown_notify);
     axum::serve(listener, router)

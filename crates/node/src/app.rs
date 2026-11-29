@@ -82,6 +82,7 @@ pub struct AppState {
     pub shutting_down: AtomicBool,
     pub fault_gen: AtomicU64,
     pub peers_version: AtomicU64,
+    pub cached_epoch: AtomicU64,
     pub epoch_propose_inflight: AtomicBool,
     pub fd_started_at: StdMutex<Instant>,
     pub http: Client,
@@ -181,6 +182,7 @@ impl AppState {
             shutting_down: AtomicBool::new(false),
             fault_gen: AtomicU64::new(0),
             peers_version: AtomicU64::new(0),
+            cached_epoch: AtomicU64::new(1),
             epoch_propose_inflight: AtomicBool::new(false),
             fd_started_at: StdMutex::new(now),
             http,
@@ -265,9 +267,14 @@ impl AppState {
 
     pub fn push_local_log(&self, clock: u64, kind: &str, message: String) {
         let seq = self.log_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let mono_ms = self.telemetry.mono_ms();
+        let node_id = self.node_id();
+        let epoch = self.cached_epoch.load(Ordering::Relaxed);
+        print_terminal_log(mono_ms, node_id, epoch, clock, kind, &message);
+
         let entry = LocalLogEntry {
             seq,
-            mono_ms: self.telemetry.mono_ms(),
+            mono_ms,
             clock,
             kind: kind.to_string(),
             message,
@@ -283,15 +290,25 @@ impl AppState {
         lock_or_recover(&self.engine).run_id.clone()
     }
 
-    /// Registers a `watch::Receiver<bool>` for ManualHold CS release (zero lost wakeup #18).
-    pub fn register_manual_cs_release(&self, resource: ResourceId) -> watch::Receiver<bool> {
+    /// Registers a single shared `watch::Receiver<bool>` across every seat in a multi-seat batch
+    /// (zero lost wakeup #18).
+    pub fn register_manual_cs_release_batch(
+        &self,
+        resources: &[ResourceId],
+    ) -> watch::Receiver<bool> {
         let (tx, rx) = watch::channel(false);
-        lock_or_recover(&self.manual_cs_releases).insert(resource, tx);
+        let mut map = lock_or_recover(&self.manual_cs_releases);
+        for &res in resources {
+            map.insert(res, tx.clone());
+        }
         rx
     }
 
-    pub fn remove_manual_cs_release(&self, resource: ResourceId) {
-        lock_or_recover(&self.manual_cs_releases).remove(&resource);
+    pub fn remove_manual_cs_release_batch(&self, resources: &[ResourceId]) {
+        let mut map = lock_or_recover(&self.manual_cs_releases);
+        for res in resources {
+            map.remove(res);
+        }
     }
 
     pub fn release_all_manual_cs(&self) -> usize {
@@ -363,6 +380,7 @@ impl AppState {
     ) {
         // 1. Bump fault_gen & switch engine run_id FIRST so waking jobs see the new run_id immediately (#11)
         self.fault_gen.fetch_add(1, Ordering::SeqCst);
+        self.cached_epoch.store(1, Ordering::Relaxed);
         {
             let mut eng = lock_or_recover(&self.engine);
             eng.self_id = self_id;
@@ -486,6 +504,7 @@ impl AppState {
                     epoch,
                     data,
                 } => {
+                    self.cached_epoch.store(epoch, Ordering::Relaxed);
                     self.telemetry.emit(
                         run_id.clone(),
                         epoch,
@@ -502,28 +521,66 @@ impl AppState {
         }
     }
 
-    pub fn sync_job_from_engine(&self, request_id: Uuid, resource: ResourceId) {
+    /// Synchronizes a single- or multi-seat batch job's RA reply progress from `EngineState`.
+    /// A peer is reported in `received_peers` ONLY once it has granted REPLY for EVERY seat in the batch;
+    /// `pending_peers` is the union of still-pending active peers across all seats in the batch.
+    pub fn sync_job_from_engine_batch(&self, request_id: Uuid, resources: &[ResourceId]) {
+        if resources.is_empty() {
+            return;
+        }
+        let self_id = self.node_id();
         let snap = {
             let eng = lock_or_recover(&self.engine);
-            eng.resources
-                .get(&resource)
-                .and_then(|r| r.active.as_ref())
-                .filter(|a| a.id == request_id)
-                .map(|a| {
-                    let mut pending: Vec<NodeId> = a.pending.iter().copied().collect();
-                    pending.sort();
-                    let mut received: Vec<NodeId> = a.received.iter().copied().collect();
-                    received.sort();
-                    (
-                        a.epoch,
-                        a.ts,
-                        received,
-                        pending,
-                        eng.membership.expected_replies(self.node_id()),
-                    )
-                })
+            let other_active: BTreeSet<NodeId> = eng
+                .membership
+                .active_members
+                .iter()
+                .copied()
+                .filter(|&id| id != self_id)
+                .collect();
+            let mut epoch_opt = None;
+            let mut ts_opt = None;
+            let mut union_pending: BTreeSet<NodeId> = BTreeSet::new();
+            let mut matched_any = false;
+            for res in resources {
+                if let Some(a) = eng
+                    .resources
+                    .get(res)
+                    .and_then(|r| r.active.as_ref())
+                    .filter(|a| a.id == request_id)
+                {
+                    matched_any = true;
+                    if epoch_opt.is_none() {
+                        epoch_opt = Some(a.epoch);
+                        ts_opt = Some(a.ts);
+                    }
+                    for &p in &a.pending {
+                        if other_active.contains(&p) {
+                            union_pending.insert(p);
+                        }
+                    }
+                }
+            }
+            if matched_any {
+                let pending: Vec<NodeId> = union_pending.iter().copied().collect();
+                let received: Vec<NodeId> = other_active
+                    .iter()
+                    .copied()
+                    .filter(|p| !union_pending.contains(p))
+                    .collect();
+                Some((
+                    epoch_opt.unwrap_or(eng.membership.epoch),
+                    ts_opt.unwrap_or(0),
+                    received,
+                    pending,
+                    eng.membership.expected_replies(self_id),
+                ))
+            } else {
+                None
+            }
         };
         if let Some((epoch, ts, received, pending, expected)) = snap {
+            self.cached_epoch.store(epoch, Ordering::Relaxed);
             let mut jobs = lock_or_recover(&self.jobs);
             if let Some(job) = jobs.get_mut(&request_id) {
                 job.epoch = epoch;
@@ -586,4 +643,43 @@ pub fn emit_sent_event(
             serde_json::json!({ "in_reply_to": r.in_reply_to }),
         );
     }
+}
+
+fn print_terminal_log(
+    mono_ms: u64,
+    node_id: NodeId,
+    epoch: u64,
+    clock: u64,
+    kind: &str,
+    message: &str,
+) {
+    let (color, icon) = match kind {
+        "SEND_REQ" | "RETRY_REQ" => ("\x1b[36m", "📤"),
+        "RECV_REPLY" => ("\x1b[35m", "✅"),
+        "SEND_REPLY" | "RETRY_REP" => ("\x1b[95m", "📨"),
+        "DEFER" => ("\x1b[33m", "⏸️"),
+        "ENTER_CS" => ("\x1b[92m", "🔓"),
+        "EXIT_CS" => ("\x1b[32m", "🚪"),
+        "SUCCESS" | "RA_ON_OK" => ("\x1b[92m", "🎟️"),
+        "SEAT_TAKEN" | "FENCING_REJ" | "LEASE_EXP" => ("\x1b[91m", "❌"),
+        "FAULT_DEAD" | "FAULT_INJ" => ("\x1b[91m", "💀"),
+        "BLOCKED" => ("\x1b[91m", "🔒"),
+        "FD_SUSPECT" | "EPOCH_CHG" | "JOIN_ACK" | "REJOIN_REQ" => ("\x1b[93m", "🛡️"),
+        "SYNCED" | "RECOVERED" | "CONNECTED" | "RESET_OK" => ("\x1b[92m", "🟢"),
+        "MANUAL_CS" => ("\x1b[93m", "✋"),
+        "RA_OFF" | "RA_OFF_OK" => ("\x1b[93m", "⚡"),
+        _ => ("\x1b[94m", "ℹ️"),
+    };
+    let reset = "\x1b[0m";
+    let dim = "\x1b[90m";
+    println!(
+        "{dim}[+{:>6.1}s | N{} | Ep{} | C{:03}]{reset} {color}{} {:<10}{reset} │ {}",
+        mono_ms as f64 / 1000.0,
+        node_id,
+        epoch,
+        clock,
+        icon,
+        kind,
+        message
+    );
 }

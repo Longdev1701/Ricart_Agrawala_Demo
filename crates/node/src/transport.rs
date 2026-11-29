@@ -114,6 +114,20 @@ pub async fn send_request_with_retry(state: Arc<AppState>, req: RaRequest) {
             Ok(resp) if resp.status().as_u16() == 503 => {
                 // Retryable (e.g., peer is syncing / EpochAhead #06 or peer fault blocked)
                 attempt = attempt.saturating_add(1);
+                if matches!(attempt, 1 | 4 | 8 | 16) {
+                    state.push_local_log(
+                        req.clock,
+                        "RETRY_REQ",
+                        format!(
+                            "N{} ──▶ N{} trả 503 (chết/đang đồng bộ) — Outbox retry #{} (#{}:{})",
+                            req.sender_id,
+                            req.receiver_id,
+                            attempt,
+                            req.resource.showtime_id,
+                            req.resource.seat_id
+                        ),
+                    );
+                }
                 sleep(backoff_ms(attempt)).await;
             }
             Ok(resp) if resp.status().as_u16() == 409 => {
@@ -126,6 +140,20 @@ pub async fn send_request_with_retry(state: Arc<AppState>, req: RaRequest) {
             }
             Ok(_) | Err(_) => {
                 attempt = attempt.saturating_add(1);
+                if matches!(attempt, 1 | 4 | 8 | 16) {
+                    state.push_local_log(
+                        req.clock,
+                        "RETRY_REQ",
+                        format!(
+                            "N{} ──▶ N{} không phản hồi / timeout — Outbox retry #{} (#{}:{})",
+                            req.sender_id,
+                            req.receiver_id,
+                            attempt,
+                            req.resource.showtime_id,
+                            req.resource.seat_id
+                        ),
+                    );
+                }
                 sleep(backoff_ms(attempt)).await;
             }
         }
@@ -178,6 +206,18 @@ pub async fn send_reply_with_retry(state: Arc<AppState>, reply: RaReply, is_repl
 
         if fault_snap.should_drop_packet() {
             attempt += 1;
+            if matches!(attempt, 1 | 4 | 8) {
+                state.push_local_log(
+                    reply.clock,
+                    "RETRY_REP",
+                    format!(
+                        "Drop giả lập REPLY → N{} — thử lại #{} (giữ nguyên msg_id={})",
+                        reply.receiver_id,
+                        attempt,
+                        &reply.message_id.to_string()[..8]
+                    ),
+                );
+            }
             sleep(backoff_ms(attempt)).await;
             continue;
         }

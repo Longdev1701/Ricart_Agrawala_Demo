@@ -111,13 +111,42 @@ html, body, #root {
 
 .progress-bg { width: 100%; height: 6px; border-radius: 999px; background: #1e293b; overflow: hidden; margin-bottom: 5px; }
 .progress-fill { height: 100%; background: linear-gradient(90deg, #38bdf8, #818cf8, #22c55e); transition: width 0.2s ease; }
+.ra-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; margin-bottom: 5px; }
+.ra-step {
+  border: 1px solid var(--border); background: rgba(15, 23, 42, 0.72); border-radius: 6px;
+  padding: 2.5px 4px; font-size: 9.2px; font-weight: 700; text-align: center; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ra-step.done { background: rgba(34, 197, 94, 0.16); border-color: rgba(34, 197, 94, 0.52); color: #86efac; }
+.ra-step.active { background: rgba(56, 189, 248, 0.2); border-color: #38bdf8; color: #e0f2fe; box-shadow: 0 0 8px rgba(56, 189, 248, 0.25); }
+.ra-step.active-warn { background: rgba(245, 158, 11, 0.2); border-color: #f59e0b; color: #fde68a; }
+.ra-step.active-err { background: rgba(239, 68, 68, 0.22); border-color: #ef4444; color: #fecaca; }
+
 .peer-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 5px; }
-.peer-chip { border: 1px solid var(--border); background: #0b1120; border-radius: 6px; padding: 3px 4px; font-size: 10px; font-weight: 700; text-align: center; color: var(--muted); }
-.peer-chip.ok { background: rgba(192, 132, 252, 0.18); border-color: rgba(192, 132, 252, 0.55); color: #f3e8ff; }
-.peer-chip.wait { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.5); color: #fde68a; }
+.peer-chip {
+  border: 1px solid var(--border); background: #0b1120; border-radius: 7px;
+  padding: 4px 6px; font-size: 9.8px; font-weight: 700; color: var(--muted);
+  display: flex; flex-direction: column; gap: 2px;
+}
+.peer-chip-top { display: flex; justify-content: space-between; align-items: center; font-size: 10px; }
+.peer-chip-sub { font-size: 9.2px; font-weight: 600; opacity: 0.95; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.peer-chip-defer { font-size: 8.6px; color: #fde68a; background: rgba(245, 158, 11, 0.18); border-radius: 4px; padding: 1px 4px; }
+.peer-chip.ok { background: rgba(192, 132, 252, 0.18); border-color: rgba(192, 132, 252, 0.6); color: #f3e8ff; }
+.peer-chip.wait { background: rgba(245, 158, 11, 0.16); border-color: rgba(245, 158, 11, 0.55); color: #fde68a; }
 .peer-chip.suspected { background: rgba(249, 115, 22, 0.24); border-color: #fb923c; color: #ffedd5; }
 .peer-chip.off { background: rgba(239, 68, 68, 0.2); border-color: rgba(239, 68, 68, 0.55); color: #fecaca; }
 .peer-chip.excl { opacity: 0.55; text-decoration: line-through; }
+
+.defer-banner {
+  margin-top: 5px; padding: 3px 7px; border-radius: 6px; font-size: 9.8px; font-weight: 700;
+  border: 1px dashed rgba(245, 158, 11, 0.65); background: rgba(245, 158, 11, 0.13); color: #fde68a;
+}
+.log-filters { display: flex; gap: 3px; align-items: center; }
+.log-filter-btn {
+  border: 1px solid var(--border); background: rgba(30, 41, 59, 0.7); color: var(--muted);
+  border-radius: 5px; padding: 1px 6px; font-size: 9px; font-weight: 700; cursor: pointer;
+}
+.log-filter-btn.active { background: rgba(56, 189, 248, 0.22); border-color: #38bdf8; color: #e0f2fe; }
 
 .log-box { flex: 1; min-height: 0; overflow-y: auto; border: 1px solid rgba(51, 65, 85, 0.78); border-radius: 7px; background: rgba(6, 10, 20, 0.94); font-size: 9.8px; }
 .log-head, .log-row { display: grid; grid-template-columns: 46px 36px 76px 1fr; gap: 4px; padding: 3px 6px; align-items: center; }
@@ -170,7 +199,16 @@ body.theme-light .pill-wanted { background: #fef3c7; border-color: #d97706; colo
 body.theme-light .pill-sold { background: #fee2e2; border-color: #dc2626; color: #991b1b; }
 body.theme-light .pill-epoch { background: #e0e7ff; border-color: #6366f1; color: #3730a3; }
 body.theme-light .progress-bg { background: #e2e8f0; }
+body.theme-light .ra-step { background: #f8fafc; border-color: #cbd5e1; color: #475569; }
+body.theme-light .ra-step.done { background: #dcfce7; border-color: #16a34a; color: #14532d; }
+body.theme-light .ra-step.active { background: #dbeafe; border-color: #2563eb; color: #1e3a8a; box-shadow: none; }
+body.theme-light .ra-step.active-warn { background: #fef3c7; border-color: #d97706; color: #78350f; }
+body.theme-light .ra-step.active-err { background: #fee2e2; border-color: #dc2626; color: #991b1b; }
 body.theme-light .peer-chip { background: #f8fafc; border-color: #cbd5e1; color: #475569; }
+body.theme-light .peer-chip-defer { background: #fef3c7; color: #92400e; }
+body.theme-light .defer-banner { background: #fef3c7; border-color: #d97706; color: #92400e; }
+body.theme-light .log-filter-btn { background: #f1f5f9; border-color: #cbd5e1; color: #475569; }
+body.theme-light .log-filter-btn.active { background: #dbeafe; border-color: #2563eb; color: #1e3a8a; }
 body.theme-light .peer-chip.ok { background: #f3e8ff; border-color: #7c3aed; color: #581c87; }
 body.theme-light .peer-chip.wait { background: #fef3c7; border-color: #d97706; color: #78350f; }
 body.theme-light .peer-chip.suspected { background: #ffedd5; border-color: #ea580c; color: #9a3412; }
