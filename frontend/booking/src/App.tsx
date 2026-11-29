@@ -464,6 +464,9 @@ export default function App() {
     if (!status) return "Đang kết nối Booking Node...";
     if (!status.cluster_connected) return "Chưa kết nối cụm LAN Monitor";
     if (status.active_fault === "DEAD") return "Node đang ở trạng thái DEAD";
+    if (status.fault_mode === "STRICT_RA" && !status.is_synced) {
+      return "TREO TÁI HÒA NHẬP (STRICT_RA • Sync: NO) — cần Reset cụm hoặc đổi FD_LEASE";
+    }
     if (status.fault_mode !== "RA_OFF" && !status.is_synced) return "Đang đồng bộ Dynamic Re-join (is_synced=false)";
     if (status.fault_mode === "STRICT_RA" && status.active_members.length < 2) {
       return `STRICT_RA cần ít nhất 2 Node kết nối (hiện có ${status.active_members.length})`;
@@ -599,21 +602,25 @@ export default function App() {
       );
       if (!res.ok) {
         const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
-        const friendly =
-          err.error === "REJOIN_NOT_ALLOWED_IN_STRICT_RA"
-            ? "RA thường (STRICT_RA) KHÔNG cho phép tái gia nhập sau khi DEAD — hãy chuyển sang chế độ FD_LEASE hoặc bấm 'Reset cụm' trên Monitor!"
-            : `Không thể đổi sự cố: ${err.error}`;
-        setActionNotice({ kind: "err", text: friendly });
+        setActionNotice({ kind: "err", text: `Không thể đổi sự cố: ${err.error}` });
       } else {
-        setActionNotice({
-          kind: "ok",
-          text:
-            fault === "NONE"
-              ? triggerRejoin
-                ? "Đã tắt sự cố và kích hoạt Dynamic Re-join"
-                : "Đã khôi phục trạng thái bình thường"
-              : `Đã bật sự cố ${fault}`
-        });
+        const body = await res.json().catch(() => ({}));
+        if (body.rejoin_hung_strict_ra) {
+          setActionNotice({
+            kind: "err",
+            text: "Đã thoát DEAD nhưng BỊ TREO TÁI HÒA NHẬP (Sync: NO): RA thường (1981) không có giao thức JOIN/JOIN_ACK nên không thể tự đồng bộ và các máy đang chờ REPLY vẫn treo vĩnh viễn. Hãy bấm 'Reset cụm' trên Monitor hoặc chuyển sang FD_LEASE!"
+          });
+        } else {
+          setActionNotice({
+            kind: "ok",
+            text:
+              fault === "NONE"
+                ? triggerRejoin
+                  ? "Đã tắt sự cố và kích hoạt Dynamic Re-join"
+                  : "Đã khôi phục trạng thái bình thường"
+                : `Đã bật sự cố ${fault}`
+          });
+        }
       }
       fetchStatus();
     } catch (e) {
@@ -1434,6 +1441,25 @@ export default function App() {
             ))}
           </div>
 
+          {status?.fault_mode === "STRICT_RA" && status.active_fault !== "DEAD" && !status.is_synced && (
+            <div
+              style={{
+                border: "1.5px dashed var(--sold)",
+                borderRadius: 8,
+                padding: "6px 10px",
+                background: "rgba(239,68,68,0.12)",
+                flexShrink: 0
+              }}
+            >
+              <div style={{ fontWeight: 800, color: "var(--sold)" }}>
+                ĐANG TREO TÁI HÒA NHẬP TRONG RA THƯỜNG (Sync: NO)
+              </div>
+              <div style={{ fontSize: 11 }}>
+                Máy đã thoát trạng thái DEAD (Fault: NONE) nhưng bị treo vì thuật toán Ricart–Agrawala nguyên bản (1981) không có giao thức Dynamic Re-join (JOIN/JOIN_ACK) và Heartbeat. Máy này không thể xin CS và các máy khác đang chờ REPLY vẫn treo vĩnh viễn. Bấm &apos;Reset cụm&apos; trên Monitor hoặc chuyển sang FD_LEASE để khôi phục.
+              </div>
+            </div>
+          )}
+
           {job?.status === "BLOCKED" && (
             <div
               style={{
@@ -1526,7 +1552,11 @@ export default function App() {
       <div className="footer">
         <div className="footer-top mono" style={{ fontSize: 10.5 }}>
           <div>
-            <b>Node {status?.node_id ?? "—"}</b> • Sync: {status?.is_synced ? "OK" : "NO"} • Ep {status?.epoch ?? "—"}
+            <b>Node {status?.node_id ?? "—"}</b> • Sync:{" "}
+            <b style={{ color: status?.is_synced ? "var(--held)" : "var(--sold)" }}>
+              {status?.is_synced ? "OK" : "NO"}
+            </b>{" "}
+            • Ep {status?.epoch ?? "—"}
           </div>
           <div>
             Clock: <b>{status?.clock ?? 0}</b> • Active: [{(status?.active_members ?? []).join(",")}]
@@ -1606,7 +1636,7 @@ export default function App() {
                 onClick={() => triggerFault("NONE", true)}
                 title={
                   status.fault_mode === "STRICT_RA"
-                    ? "RA thường (STRICT_RA) không hỗ trợ Re-join sau khi DEAD — cần FD_LEASE hoặc Reset cụm"
+                    ? "Thử tái hòa nhập sau khi DEAD trong RA thường (thoát DEAD nhưng vẫn treo Sync: NO vì RA 1981 không có JOIN/JOIN_ACK)"
                     : "Chạy giao thức Dynamic Re-join 4 bước để đồng bộ Clock & Epoch vào lại cụm"
                 }
               >

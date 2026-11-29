@@ -484,20 +484,18 @@ pub async fn set_local_fault(
         let f = state.fault.read().await;
         (f.kind, f.had_dead_crash)
     };
-    // Bug #21: In STRICT_RA, forbid ANY exit from had_dead_crash (even with trigger_rejoin=false!)
-    // until a coordinated DEMO_RESET creates a fresh run_id.
-    if prev_had_dead && req.fault != FaultKind::Dead && mode == FaultMode::StrictRa {
-        state.push_local_log(
-            clk,
-            "BLOCKED",
-            "409 REJOIN_NOT_ALLOWED_IN_STRICT_RA — Đổi sang FD_LEASE hoặc Reset cụm!".into(),
-        );
-        return (
-            StatusCode::CONFLICT,
-            Json(json!({ "error": "REJOIN_NOT_ALLOWED_IN_STRICT_RA" })),
+
+    let (is_synced_before, in_active_before) = {
+        let eng = lock_or_recover(&state.engine);
+        (
+            eng.membership.is_synced,
+            eng.membership.active_members.contains(&state.node_id()),
         )
-            .into_response();
-    }
+    };
+
+    let rejoin_hung_strict_ra = mode == FaultMode::StrictRa
+        && req.fault != FaultKind::Dead
+        && (prev_had_dead || !is_synced_before);
 
     {
         let mut f = state.fault.write().await;
@@ -512,7 +510,7 @@ pub async fn set_local_fault(
             .collect::<HashSet<_>>();
         if req.fault == FaultKind::Dead {
             f.had_dead_crash = true;
-        } else if req.fault == FaultKind::None {
+        } else if req.fault == FaultKind::None && !rejoin_hung_strict_ra {
             f.had_dead_crash = false;
         }
     }
@@ -538,24 +536,34 @@ pub async fn set_local_fault(
             p.last_heartbeat_at = now;
             p.suspected = false;
         }
-        let (is_synced_now, in_active_now) = {
-            let eng = lock_or_recover(&state.engine);
-            (
-                eng.membership.is_synced,
-                eng.membership.active_members.contains(&state.node_id()),
-            )
-        };
-        state.push_local_log(clk, "RECOVERED", "Đã tắt sự cố cục bộ".into());
-        let needs_rejoin = req.trigger_rejoin
-            || prev_had_dead
-            || prev_kind == FaultKind::Partition
-            || !is_synced_now
-            || !in_active_now;
-        if needs_rejoin && mode == FaultMode::FdLease {
-            let st = Arc::clone(&state);
-            tokio::spawn(async move {
-                start_dynamic_rejoin(st).await;
-            });
+        if rejoin_hung_strict_ra {
+            // Classic RA (1981): allow exiting DEAD so the node comes back online,
+            // but keep `is_synced = false` because STRICT_RA has no JOIN/JOIN_ACK recovery protocol.
+            // Both this node (SYNCING / Sync: NO) and peers waiting for its lost REPLY stay hung
+            // until a coordinated Monitor Reset or switching to FD_LEASE.
+            state.push_local_log(
+                clk,
+                "REJOIN_REQ",
+                "Đã thoát DEAD trong STRICT_RA — thử tái hòa nhập vào cụm...".into(),
+            );
+            state.push_local_log(
+                clk,
+                "BLOCKED",
+                "[STRICT_RA] TREO TÁI HÒA NHẬP (Sync: NO) — RA thường (1981) không có giao thức JOIN/JOIN_ACK & Heartbeat! Máy này không thể tự đồng bộ và các máy đang chờ REPLY vẫn treo vĩnh viễn tới khi bấm 'Reset cụm' hoặc đổi sang FD_LEASE.".into(),
+            );
+        } else {
+            state.push_local_log(clk, "RECOVERED", "Đã tắt sự cố cục bộ".into());
+            let needs_rejoin = req.trigger_rejoin
+                || prev_had_dead
+                || prev_kind == FaultKind::Partition
+                || !is_synced_before
+                || !in_active_before;
+            if needs_rejoin && mode == FaultMode::FdLease {
+                let st = Arc::clone(&state);
+                tokio::spawn(async move {
+                    start_dynamic_rejoin(st).await;
+                });
+            }
         }
     } else {
         state.push_local_log(
@@ -564,6 +572,8 @@ pub async fn set_local_fault(
             format!("Bật sự cố cục bộ {:?}", req.fault),
         );
     }
+
+    let is_synced_after = lock_or_recover(&state.engine).membership.is_synced;
 
     state.telemetry.emit(
         run_id,
@@ -580,12 +590,19 @@ pub async fn set_local_fault(
             "drop_rate": req.drop_rate,
             "blocked_peers": req.blocked_peers,
             "trigger_rejoin": req.trigger_rejoin,
+            "rejoin_hung_strict_ra": rejoin_hung_strict_ra,
+            "is_synced": is_synced_after,
         }),
     );
 
     (
         StatusCode::OK,
-        Json(json!({ "ok": true, "fault": req.fault })),
+        Json(json!({
+            "ok": true,
+            "fault": req.fault,
+            "is_synced": is_synced_after,
+            "rejoin_hung_strict_ra": rejoin_hung_strict_ra,
+        })),
     )
         .into_response()
 }
@@ -780,6 +797,13 @@ pub async fn internal_ra_request(
             // Bug #06: Retryable 503 while syncing / behind sender epoch (nothing cached!)
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "EPOCH_AHEAD_RETRY" })),
+        )
+            .into_response(),
+        Err(RaError::NotSynced) => (
+            // Node revived after crash without completing sync (e.g. STRICT_RA rejoin hang):
+            // return retryable 503 and NEVER send a stale REPLY.
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "NODE_SYNCING_REJOIN" })),
         )
             .into_response(),
         Err(e) => (
@@ -1517,6 +1541,14 @@ pub async fn internal_test_prepare(
         for p in state.peers.write().await.values_mut() {
             p.last_heartbeat_at = now;
             p.suspected = false;
+        }
+        let is_synced_now = lock_or_recover(&state.engine).membership.is_synced;
+        if !is_synced_now && !state.fault.read().await.is_dead() {
+            state.fault.write().await.had_dead_crash = false;
+            let st = Arc::clone(&state);
+            tokio::spawn(async move {
+                start_dynamic_rejoin(st).await;
+            });
         }
     }
 

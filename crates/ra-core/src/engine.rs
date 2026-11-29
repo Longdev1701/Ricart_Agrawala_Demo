@@ -296,6 +296,13 @@ impl RaEngine {
             return Err(RaError::InvalidEnvelope("clock or epoch out of bounds"));
         }
 
+        if self.membership.mode == FaultMode::StrictRa && !self.membership.is_synced {
+            // After a DEAD crash in STRICT_RA, even if the node revives online, classic RA (1981)
+            // has no JOIN/JOIN_ACK recovery protocol; staying unsynced prevents issuing stale REPLYs
+            // so waiting peers remain hung (and mutual exclusion stays safe) until Reset or FD_LEASE.
+            return Err(RaError::NotSynced);
+        }
+
         if self.membership.mode == FaultMode::FdLease {
             // Bug #06: If sender is on a newer epoch or we have not finished syncing,
             // reject as retryable WITHOUT touching clock or writing a stale epoch into DecisionCache.
@@ -2236,5 +2243,80 @@ mod tests {
         for res in &all_40 {
             assert_eq!(nodes[&1].resources[res].current_state(), State::Released);
         }
+    }
+
+    #[test]
+    fn strict_ra_revived_after_crash_stays_unsynced_and_peers_stay_hung() {
+        let res = ResourceId::new(101, 5);
+        let mut n1 = RaEngine::new(1, "run-strict-hang".into(), FaultMode::StrictRa, all_four());
+        let mut n2 = RaEngine::new(2, "run-strict-hang".into(), FaultMode::StrictRa, all_four());
+        let mut n3 = RaEngine::new(3, "run-strict-hang".into(), FaultMode::StrictRa, all_four());
+        let mut n4 = RaEngine::new(4, "run-strict-hang".into(), FaultMode::StrictRa, all_four());
+
+        // N1 enters CS (HELD)
+        let req1 = Uuid::new_v4();
+        let (_, a1) = n1.begin(res, req1).unwrap();
+        for act in a1 {
+            if let Action::SendRequest(r) = act {
+                let rep_acts = match r.receiver_id {
+                    2 => n2.on_request(&r).unwrap(),
+                    3 => n3.on_request(&r).unwrap(),
+                    4 => n4.on_request(&r).unwrap(),
+                    _ => unreachable!(),
+                };
+                for ra in rep_acts {
+                    if let Action::SendReply { reply, .. } = ra {
+                        n1.on_reply(&reply).unwrap();
+                    }
+                }
+            }
+        }
+        n1.try_enter(res, req1).unwrap();
+
+        // N2 requests the same seat -> N3 & N4 reply, N1 defers N2
+        let req2 = Uuid::new_v4();
+        let (_, a2) = n2.begin(res, req2).unwrap();
+        let mut req_n2_to_n1 = None;
+        for act in a2 {
+            if let Action::SendRequest(r) = act {
+                let rep_acts = match r.receiver_id {
+                    1 => {
+                        req_n2_to_n1 = Some(r.clone());
+                        n1.on_request(&r).unwrap()
+                    }
+                    3 => n3.on_request(&r).unwrap(),
+                    4 => n4.on_request(&r).unwrap(),
+                    _ => unreachable!(),
+                };
+                for ra in rep_acts {
+                    if let Action::SendReply { reply, .. } = ra {
+                        n2.on_reply(&reply).unwrap();
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            n2.try_enter(res, req2).unwrap_err(),
+            RaError::NotReadyToEnter
+        );
+
+        // N1 crashes in CS (RAM wiped, is_synced = false)
+        n1.simulate_crash_ram_loss();
+        assert!(!n1.membership.is_synced);
+
+        // Even after N1 comes back online in STRICT_RA (attempting rejoin without FD_LEASE),
+        // N1 stays unsynced: it refuses to reply to N2's retried REQUEST and cannot begin new CS!
+        assert_eq!(
+            n1.on_request(req_n2_to_n1.as_ref().unwrap()).unwrap_err(),
+            RaError::NotSynced
+        );
+        assert_eq!(
+            n1.begin(res, Uuid::new_v4()).unwrap_err(),
+            RaError::NotSynced
+        );
+        assert_eq!(
+            n2.try_enter(res, req2).unwrap_err(),
+            RaError::NotReadyToEnter
+        );
     }
 }
