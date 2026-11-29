@@ -1,13 +1,18 @@
 ﻿param(
   [string]$RunId = "local-001",
+  [ValidateSet("RA_OFF", "STRICT_RA", "FD_LEASE")]
   [string]$FaultMode = "STRICT_RA",
   [string]$InternalToken = "local-dev-secret",
   [string]$DatabaseUrl = "postgres://cinema_app:cinema_local_dev@127.0.0.1:5432/cinema",
+  [switch]$Docker,
   [switch]$Release,
   [switch]$Rebuild
 )
 
 $ErrorActionPreference = "Stop"
+if ($Docker -and -not $PSBoundParameters.ContainsKey("DatabaseUrl")) {
+  $DatabaseUrl = "postgres://cinema_app:cinema_local_dev@127.0.0.1:5433/cinema"
+}
 if (Test-Path "$env:USERPROFILE\.cargo\bin") {
   $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 }
@@ -17,16 +22,28 @@ $binDir = Join-Path $root "target\$profile"
 $monBin = Join-Path $binDir "monitor.exe"
 $nodeBin = Join-Path $binDir "node.exe"
 
+# Warn clearly if frontend dist folders have not been built yet (#77)
+foreach ($dist in @("frontend\monitor\dist\index.html", "frontend\booking\dist\index.html")) {
+  if (-not (Test-Path (Join-Path $root $dist))) {
+    Write-Host "[CANH BAO] Chua co $dist — hay chay 'npm ci && npm run build' trong frontend/booking va frontend/monitor!" -ForegroundColor Yellow
+  }
+}
+
 if ($Rebuild -or -not (Test-Path $monBin) -or -not (Test-Path $nodeBin)) {
-  Write-Host "Building workspace ($profile)..." -ForegroundColor Cyan
-  if ($Release) { cargo build --release --workspace } else { cargo build --workspace }
-  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  Write-Host "Building workspace ($profile) from $root..." -ForegroundColor Cyan
+  Push-Location $root
+  try {
+    if ($Release) { cargo build --release --workspace } else { cargo build --workspace }
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+  } finally {
+    Pop-Location
+  }
 }
 
 $allPeers = (1..4 | ForEach-Object { "$_@127.0.0.1:$(8080 + $_)" }) -join ","
 $procs = @()
 
-# Detect real LAN IPv4 address(es) so other 4 laptops can open directly in browser
+# Detect real LAN IPv4 address(es) so other laptops can open directly in browser
 $lanIps = @()
 try {
   $lanIps = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
@@ -43,22 +60,22 @@ if (-not $lanIps -or $lanIps.Count -eq 0) {
 }
 $primaryIp = $lanIps[0]
 
-# Ensure Windows Firewall allows LAN laptops to access 8081-8084 & 8090 (5432 stays closed!)
+# Bug #60: Restrict Windows Firewall rule strictly to Private profile & LocalSubnet (5432 stays closed!)
 $fwRuleName = "Distributed Cinema LAN Web (8081-8084, 8090)"
 $hasFwRule = $null -ne (Get-NetFirewallRule -DisplayName $fwRuleName -ErrorAction SilentlyContinue)
 if (-not $hasFwRule) {
   $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
   if ($isAdmin) {
-    New-NetFirewallRule -DisplayName $fwRuleName -Direction Inbound -Protocol TCP -LocalPort 8081-8084,8090 -Action Allow | Out-Null
-    Write-Host "Da tu dong mo Windows Firewall cho cong 8081-8084, 8090 (cong 5432 van dong kin)." -ForegroundColor Green
+    New-NetFirewallRule -DisplayName $fwRuleName -Direction Inbound -Protocol TCP -LocalPort 8081-8084,8090 -Profile Private -RemoteAddress LocalSubnet -Action Allow | Out-Null
+    Write-Host "Da tu dong mo Windows Firewall (Private + LocalSubnet) cho cong 8081-8084, 8090." -ForegroundColor Green
   } else {
-    Write-Host "`n[LUU Y FIREWALL] De 4 laptop khac vao duoc qua Wi-Fi/LAN, hay mo PowerShell (Run as Administrator) va chay 1 lan:" -ForegroundColor Yellow
-    Write-Host "  New-NetFirewallRule -DisplayName '$fwRuleName' -Direction Inbound -Protocol TCP -LocalPort 8081-8084,8090 -Action Allow`n" -ForegroundColor White
+    Write-Host "`n[LUU Y FIREWALL] De laptop khac trong LAN truy cap, chay 1 lan bang PowerShell Administrator:" -ForegroundColor Yellow
+    Write-Host "  New-NetFirewallRule -DisplayName '$fwRuleName' -Direction Inbound -Protocol TCP -LocalPort 8081-8084,8090 -Profile Private -RemoteAddress LocalSubnet -Action Allow`n" -ForegroundColor White
   }
 }
 
 try {
-  Write-Host "Starting Laptop 5 Monitor + Storage Gateway on http://0.0.0.0:8090..." -ForegroundColor Magenta
+  Write-Host "Starting Laptop 5 Monitor + Storage Gateway on http://0.0.0.0:8090 (DB: $DatabaseUrl)..." -ForegroundColor Magenta
   $monEnv = @{
     BIND_ADDR = "0.0.0.0:8090"
     RUN_ID = $RunId
@@ -66,6 +83,8 @@ try {
     INTERNAL_TOKEN = $InternalToken
     DATABASE_URL = $DatabaseUrl
     DB_MAX_CONNECTIONS = "15"
+    DEMO_RESET_ENABLED = "true"
+    TEST_MODE = "true"
     STATIC_DIR = (Join-Path $root "frontend\monitor\dist")
     TELEMETRY_DIR = (Join-Path $root "logs")
     RUST_LOG = "info"
@@ -75,9 +94,14 @@ try {
   $monPsi.WorkingDirectory = $root
   $monPsi.UseShellExecute = $false
   foreach ($k in $monEnv.Keys) { $monPsi.Environment[$k] = $monEnv[$k] }
-  $procs += [System.Diagnostics.Process]::Start($monPsi)
+  $monProc = [System.Diagnostics.Process]::Start($monPsi)
+  $procs += $monProc
 
   Start-Sleep -Seconds 2
+  # Bug #77: Check whether Monitor crashed immediately on startup!
+  if ($monProc.HasExited) {
+    throw "Monitor process exited immediately with code $($monProc.ExitCode)! Check DATABASE_URL / port 8090."
+  }
 
   for ($i = 1; $i -le 4; $i++) {
     $port = 8080 + $i
@@ -101,20 +125,16 @@ try {
     $procs += [System.Diagnostics.Process]::Start($psi)
   }
 
-  Write-Host "`nAll 5 services started (4 Nodes + 1 Monitor) — SAN SANG MO TREN 5 LAPTOP QUA TRINH DUYET!" -ForegroundColor Green
-  Write-Host "  May chu nay (Laptop 5 - Monitor): http://127.0.0.1:8090  (LAN: http://${primaryIp}:8090)" -ForegroundColor Yellow
-  Write-Host "  Laptop 1 (Booking Node 1):        http://${primaryIp}:8081" -ForegroundColor Cyan
-  Write-Host "  Laptop 2 (Booking Node 2):        http://${primaryIp}:8082" -ForegroundColor Cyan
-  Write-Host "  Laptop 3 (Booking Node 3):        http://${primaryIp}:8083" -ForegroundColor Cyan
-  Write-Host "  Laptop 4 (Booking Node 4):        http://${primaryIp}:8084" -ForegroundColor Cyan
-  if ($lanIps.Count -gt 1) {
-    Write-Host "  (Cac IP LAN khac phat hien tren may nay: $($lanIps -join ', '))" -ForegroundColor DarkGray
-  }
+  Write-Host "`nAll 5 services started (4 Nodes + 1 Monitor)!" -ForegroundColor Green
+  Write-Host "  Monitor (:8090): http://127.0.0.1:8090  (LAN: http://${primaryIp}:8090)" -ForegroundColor Yellow
+  Write-Host "  Node 1..4:       http://${primaryIp}:8081 .. 8084" -ForegroundColor Cyan
   Write-Host "Press Ctrl+C to stop all 5 processes." -ForegroundColor Gray
   while ($true) { Start-Sleep -Seconds 1 }
 } finally {
   Write-Host "`nStopping all local cluster processes..." -ForegroundColor Yellow
   foreach ($p in $procs) {
-    if ($p -and -not $p.HasExited) { $p.Kill() }
+    try {
+      if ($p -and -not $p.HasExited) { $p.Kill() }
+    } catch {}
   }
 }

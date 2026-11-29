@@ -34,6 +34,8 @@ Cả **5 laptop** tải cùng 1 repository về (cùng Wi-Fi hoặc Hotspot đi�
 - **Hoặc Docker Compose (`127.0.0.1:5433`, tự chạy migration & seed):**
   ```powershell
   docker compose up -d
+  # Khi dùng Docker Compose, đặt cổng 5433 cho Monitor trên Laptop 5:
+  $env:DATABASE_URL = "postgres://cinema_app:cinema_local_dev@127.0.0.1:5433/cinema"
   ```
 
 ### Bước 2: Build Frontend (chạy trên máy mới tải về hoặc sau khi `git pull`)
@@ -84,11 +86,11 @@ Khi có bản cập nhật mới trên nhánh `main`, bấm **`Ctrl+C`** dừng 
 ### Mở Firewall nếu Monitor báo `FW/OFF` cho máy vừa kết nối
 Nếu máy Node đã kết nối được tới Laptop 5 nhưng trên Monitor cột Health hiện **`FW/OFF`** (do Windows Firewall chặn chiều gọi vào cổng `8080`), mở **PowerShell quyền Administrator** trên đúng máy đó và chạy 1 lần:
 ```powershell
-# Trên Laptop 1–4 (mở cổng 8080)
-New-NetFirewallRule -DisplayName 'Cinema Node 8080' -Direction Inbound -Protocol TCP -LocalPort 8080 -Action Allow
+# Trên Laptop 1–4 (mở cổng 8080 chỉ cho mạng LAN Private)
+New-NetFirewallRule -DisplayName 'Cinema Node 8080' -Direction Inbound -Protocol TCP -LocalPort 8080 -Profile Private -RemoteAddress LocalSubnet -Action Allow
 
-# Trên Laptop 5 (chỉ mở cổng 8090 — giữ cổng 5432 đóng kín!)
-New-NetFirewallRule -DisplayName 'Cinema Monitor 8090' -Direction Inbound -Protocol TCP -LocalPort 8090 -Action Allow
+# Trên Laptop 5 (chỉ mở cổng 8090 cho mạng LAN Private — giữ cổng 5432 đóng kín!)
+New-NetFirewallRule -DisplayName 'Cinema Monitor 8090' -Direction Inbound -Protocol TCP -LocalPort 8090 -Profile Private -RemoteAddress LocalSubnet -Action Allow
 ```
 
 > *(Tùy chọn nâng cao: nếu muốn cấu hình cố định bằng file `.env` tĩnh không cần bấm trên Web, vẫn có thể dùng `.\scripts\gen-env.ps1 -Ip1 ... -Ip5 ...`.)*
