@@ -5,6 +5,7 @@ mod metrics;
 mod projection;
 mod state;
 mod storage_api;
+mod sync_hub;
 mod ws;
 
 use axum::http::StatusCode;
@@ -116,6 +117,9 @@ async fn main() {
             post(collector::demo_toggle_ingest),
         )
         .route("/ws/events", get(ws::ws_events))
+        // Browser extension 0.01ms simultaneous click test hub (pure test relay, zero RA logic)
+        .route("/api/sync/time", get(sync_hub::sync_time))
+        .route("/ws/sync", get(sync_hub::ws_sync))
         // Clean JSON 404 for unknown /api/* or /internal/* routes
         .route("/api/*path", any(api_not_found))
         .route("/internal/*path", any(api_not_found))

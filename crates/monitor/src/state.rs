@@ -1,4 +1,5 @@
 use crate::projection::RunProjection;
+use crate::sync_hub::SyncHub;
 use reqwest::Client;
 use serde_json::Value;
 use shared::{ConnectivityReportDto, CsMode, FaultMode, MonitorConfig, NodeId};
@@ -110,6 +111,8 @@ pub struct MonitorState {
     pub connectivity_cache: RwLock<Option<(Instant, ConnectivityReportDto)>>,
     /// Optional barrier ONLY for RA_OFF sandbox demonstration (TC17).
     pub sandbox_barriers: AsyncMutex<HashMap<String, Arc<Barrier>>>,
+    /// Lightweight browser-extension clock & click sync hub (purely test harness, zero RA role).
+    pub sync_hub: SyncHub,
 }
 
 impl MonitorState {
@@ -156,6 +159,7 @@ impl MonitorState {
             register_lock: AsyncMutex::new(()),
             connectivity_cache: RwLock::new(None),
             sandbox_barriers: AsyncMutex::new(HashMap::new()),
+            sync_hub: SyncHub::new(),
         })
     }
 
