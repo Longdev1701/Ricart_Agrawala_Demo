@@ -28,14 +28,62 @@ pub fn parse_peers(raw: &str) -> Result<BTreeMap<NodeId, String>, ConfigError> {
             .trim()
             .parse()
             .map_err(|_| ConfigError::Invalid("PEERS", entry.to_string()))?;
-        let url = if addr.starts_with("http://") || addr.starts_with("https://") {
-            addr.trim_end_matches('/').to_string()
+        if !(1..=4).contains(&id) {
+            return Err(ConfigError::Invalid(
+                "PEERS",
+                format!("peer id out of 1..=4: {id}"),
+            ));
+        }
+        let addr_trimmed = addr.trim().trim_end_matches('/');
+        if addr_trimmed.is_empty() {
+            return Err(ConfigError::Invalid("PEERS", entry.to_string()));
+        }
+        let url = if addr_trimmed.starts_with("http://") || addr_trimmed.starts_with("https://") {
+            addr_trimmed.to_string()
         } else {
-            format!("http://{}", addr.trim_end_matches('/'))
+            format!("http://{addr_trimmed}")
         };
-        map.insert(id, url);
+        if map.insert(id, url).is_some() {
+            return Err(ConfigError::Invalid(
+                "PEERS",
+                format!("duplicate peer id: {id}"),
+            ));
+        }
     }
     Ok(map)
+}
+
+fn load_dotenv_strict() -> Result<(), ConfigError> {
+    match dotenvy::dotenv() {
+        Ok(_) => Ok(()),
+        Err(dotenvy::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(ConfigError::Invalid(".env", format!("{e}"))),
+    }
+}
+
+fn parse_positive_u64(key: &'static str, default: u64, min: u64) -> Result<u64, ConfigError> {
+    match env::var(key) {
+        Ok(raw) => {
+            let v: u64 = raw
+                .trim()
+                .parse()
+                .map_err(|_| ConfigError::Invalid(key, raw.clone()))?;
+            if v < min {
+                return Err(ConfigError::Invalid(key, format!("{v} < minimum {min}")));
+            }
+            Ok(v)
+        }
+        Err(_) => Ok(default),
+    }
+}
+
+fn normalize_http_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
 }
 
 /// Booking Node configuration (Laptop 1..4).
@@ -61,10 +109,11 @@ pub struct NodeConfig {
 
 impl NodeConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let _ = dotenvy::dotenv();
+        load_dotenv_strict()?;
         let has_explicit_node_id = env::var("NODE_ID").is_ok();
         let node_id: NodeId = match env::var("NODE_ID") {
             Ok(v) => v
+                .trim()
                 .parse()
                 .map_err(|e| ConfigError::Invalid("NODE_ID", format!("{e}")))?,
             Err(_) => 1,
@@ -74,40 +123,45 @@ impl NodeConfig {
         }
         let bind_addr = env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8080".to_string());
         let run_id = env::var("RUN_ID").unwrap_or_else(|_| "demo-001".to_string());
+        if run_id.trim().is_empty() {
+            return Err(ConfigError::Invalid("RUN_ID", "must not be empty".into()));
+        }
         let mut peers = match env::var("PEERS") {
             Ok(raw) if !raw.trim().is_empty() => parse_peers(&raw)?,
             _ => BTreeMap::new(),
         };
         peers.remove(&node_id);
-        let monitor_url = env::var("MONITOR_URL")
-            .unwrap_or_else(|_| "http://127.0.0.1:8090".to_string())
-            .trim_end_matches('/')
-            .to_string();
+        let monitor_url = normalize_http_url(
+            &env::var("MONITOR_URL").unwrap_or_else(|_| "http://127.0.0.1:8090".to_string()),
+        );
         let internal_token =
             env::var("INTERNAL_TOKEN").unwrap_or_else(|_| "local-dev-secret".to_string());
-        let fault_mode = FaultMode::from_env_str(
-            &env::var("FAULT_MODE").unwrap_or_else(|_| "STRICT_RA".to_string()),
-        );
-        let suspect_timeout_ms = env::var("SUSPECT_TIMEOUT_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(3000);
-        let lease_ttl_ms = env::var("LEASE_TTL_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(5000);
-        let cs_mode =
-            CsMode::from_env_str(&env::var("CS_MODE").unwrap_or_else(|_| "AUTO".to_string()));
-        let cs_hold_ms = env::var("CS_HOLD_MS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(0);
+        if internal_token.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "INTERNAL_TOKEN",
+                "must not be empty".into(),
+            ));
+        }
+        let fault_mode = match env::var("FAULT_MODE") {
+            Ok(v) => FaultMode::try_from_env_str(&v)
+                .map_err(|e| ConfigError::Invalid("FAULT_MODE", e))?,
+            Err(_) => FaultMode::StrictRa,
+        };
+        let suspect_timeout_ms = parse_positive_u64("SUSPECT_TIMEOUT_MS", 3000, 500)?;
+        let lease_ttl_ms = parse_positive_u64("LEASE_TTL_MS", 5000, 500)?;
+        let cs_mode = match env::var("CS_MODE") {
+            Ok(v) => {
+                CsMode::try_from_env_str(&v).map_err(|e| ConfigError::Invalid("CS_MODE", e))?
+            }
+            Err(_) => CsMode::Auto,
+        };
+        let cs_hold_ms = parse_positive_u64("CS_HOLD_MS", 0, 0)?;
         let demo_fault_controls = env::var("DEMO_FAULT_CONTROLS")
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
             .unwrap_or(true);
         let test_mode = env::var("TEST_MODE")
             .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
-            .unwrap_or(true);
+            .unwrap_or(false);
         let static_dir = env::var("STATIC_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -149,28 +203,42 @@ pub struct MonitorConfig {
     pub internal_token: String,
     pub database_url: String,
     pub db_max_connections: u32,
+    pub demo_reset_enabled: bool,
+    pub test_mode: bool,
     pub static_dir: Option<String>,
     pub telemetry_dir: String,
 }
 
 impl MonitorConfig {
     pub fn from_env() -> Result<Self, ConfigError> {
-        let _ = dotenvy::dotenv();
+        load_dotenv_strict()?;
         let bind_addr = env::var("BIND_ADDR").unwrap_or_else(|_| "0.0.0.0:8090".to_string());
         let run_id = env::var("RUN_ID").unwrap_or_else(|_| "demo-001".to_string());
+        if run_id.trim().is_empty() {
+            return Err(ConfigError::Invalid("RUN_ID", "must not be empty".into()));
+        }
         let peers = match env::var("PEERS") {
             Ok(raw) if !raw.trim().is_empty() => parse_peers(&raw)?,
             _ => BTreeMap::new(),
         };
         let internal_token =
             env::var("INTERNAL_TOKEN").unwrap_or_else(|_| "local-dev-secret".to_string());
+        if internal_token.trim().is_empty() {
+            return Err(ConfigError::Invalid(
+                "INTERNAL_TOKEN",
+                "must not be empty".into(),
+            ));
+        }
         let database_url = env::var("DATABASE_URL").unwrap_or_else(|_| {
             "postgres://cinema_app:cinema_local_dev@127.0.0.1:5432/cinema".to_string()
         });
-        let db_max_connections = env::var("DB_MAX_CONNECTIONS")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(15);
+        let db_max_connections = parse_positive_u64("DB_MAX_CONNECTIONS", 15, 1)? as u32;
+        let demo_reset_enabled = env::var("DEMO_RESET_ENABLED")
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(true);
+        let test_mode = env::var("TEST_MODE")
+            .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
+            .unwrap_or(false);
         let static_dir = env::var("STATIC_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -190,6 +258,8 @@ impl MonitorConfig {
             internal_token,
             database_url,
             db_max_connections,
+            demo_reset_enabled,
+            test_mode,
             static_dir,
             telemetry_dir,
         })

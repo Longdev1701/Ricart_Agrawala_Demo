@@ -23,7 +23,25 @@
     "receiver_id": 1,
     "resource": { "showtime_id": 101, "seat_id": 5 },
     "request_id": "22222222-2222-4222-8222-222222222222",
+    "request_ts": 4,
     "clock": 6
+  },
+  "epoch_commit": {
+    "run_id": "demo-001",
+    "proposer_id": 1,
+    "receiver_id": 2,
+    "committed_epoch": 2,
+    "committed_members": [1, 2, 3],
+    "voters": [1, 2, 3],
+    "reason": "Heartbeat FD loại N4"
+  },
+  "rejoin_required": {
+    "run_id": "demo-001",
+    "sender_id": 1,
+    "receiver_id": 4,
+    "current_epoch": 2,
+    "clock": 15,
+    "active_members": [1, 2, 3]
   },
   "demo_reset": {
     "new_run_id": "demo-002",

@@ -29,10 +29,10 @@ pub fn validate_internal_envelope(
     receiver_id: NodeId,
     self_id: NodeId,
 ) -> Result<(), ProtocolError> {
-    if provided_token != Some(expected_token) {
+    if expected_token.trim().is_empty() || provided_token != Some(expected_token) {
         return Err(ProtocolError::Unauthorized);
     }
-    if msg_run_id != expected_run_id {
+    if msg_run_id.trim().is_empty() || msg_run_id != expected_run_id {
         return Err(ProtocolError::RunIdMismatch {
             expected: expected_run_id.to_string(),
             got: msg_run_id.to_string(),
@@ -79,6 +79,8 @@ pub struct RaReply {
     pub receiver_id: NodeId,
     pub resource: ResourceId,
     pub request_id: Uuid,
+    #[serde(default)]
+    pub request_ts: u64,
     pub clock: u64,
 }
 
@@ -91,6 +93,9 @@ pub struct FdHeartbeat {
     pub clock: u64,
     pub active_members: Vec<NodeId>,
     pub held_resources: Vec<ResourceId>,
+    /// Quorum proof: distinct voters (>= 3) that committed `epoch` (prevents 2-vote split-brain).
+    #[serde(default)]
+    pub epoch_voters: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,6 +114,18 @@ pub struct EpochProposeAck {
     pub accepted: bool,
     pub voter_id: NodeId,
     pub current_epoch: u64,
+}
+
+/// Phase-2 commit message sent ONLY after proposer collects >= MAJORITY_QUORUM (3/4) votes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EpochCommit {
+    pub run_id: String,
+    pub proposer_id: NodeId,
+    pub receiver_id: NodeId,
+    pub committed_epoch: u64,
+    pub committed_members: Vec<NodeId>,
+    pub voters: Vec<NodeId>,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -132,6 +149,8 @@ pub struct FdJoinAck {
 pub struct RejoinRequired {
     pub run_id: String,
     pub sender_id: NodeId,
+    #[serde(default)]
+    pub receiver_id: NodeId,
     pub current_epoch: u64,
     pub clock: u64,
     pub active_members: Vec<NodeId>,
@@ -296,16 +315,29 @@ pub struct IngestToggleRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestPrepareRequest {
+    pub run_id: Option<String>,
     pub fault_mode: Option<FaultMode>,
+    #[serde(alias = "synthetic_delay_ms")]
     pub delay_ms: Option<u64>,
     pub cs_hold_ms: Option<u64>,
     pub lease_ttl_ms: Option<u64>,
     pub barrier_hold_outbound: Option<bool>,
+    pub sandbox_mode: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TestStartBookingSpec {
+    pub client_request_id: Option<Uuid>,
+    pub showtime_id: i64,
+    pub seat_id: i64,
+    pub customer_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestStartRequest {
+    pub run_id: Option<String>,
     pub action: String, // "SUBMIT_BOOKING" | "RELEASE_BARRIER"
+    pub booking: Option<TestStartBookingSpec>,
     pub showtime_id: Option<i64>,
     pub seat_id: Option<i64>,
     pub customer_name: Option<String>,
@@ -313,6 +345,8 @@ pub struct TestStartRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TestSandboxRequest {
+    pub run_id: Option<String>,
+    pub attempt_id: Option<Uuid>,
     pub mode: String, // "RA_ON" | "RA_OFF"
     pub showtime_id: i64,
     pub seat_id: i64,
@@ -366,6 +400,8 @@ pub struct ClusterRegisterResponse {
     pub registered_url: String,
     #[serde(default)]
     pub node_label: String,
+    #[serde(default)]
+    pub peers_version: u64,
     pub peers: std::collections::BTreeMap<NodeId, String>,
 }
 
@@ -378,16 +414,22 @@ pub struct ClusterSyncPeersRequest {
     pub cs_mode: CsMode,
     pub cs_hold_ms: u64,
     pub lease_ttl_ms: u64,
+    #[serde(default)]
+    pub peers_version: u64,
     pub peers: std::collections::BTreeMap<NodeId, String>,
 }
 
 /// Returned by Laptop 5 Monitor (`GET /api/cluster/info`) so Laptop 5 Dashboard displays
-/// its own LAN IP prominently for Laptops 1..4 to connect.
+/// its own LAN IP prominently and authoritative cluster mode/CS config.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorInfoDto {
     pub bind_addr: String,
     pub lan_urls: Vec<String>,
     pub run_id: String,
+    pub fault_mode: FaultMode,
+    pub cs_mode: CsMode,
+    pub cs_hold_ms: u64,
+    pub lease_ttl_ms: u64,
     pub registered_nodes: std::collections::BTreeMap<NodeId, String>,
     #[serde(default)]
     pub node_labels: std::collections::BTreeMap<NodeId, String>,

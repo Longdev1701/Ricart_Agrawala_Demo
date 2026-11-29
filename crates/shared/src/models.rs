@@ -7,6 +7,8 @@ pub type NodeId = u32;
 
 pub const CLUSTER_SIZE: usize = 4;
 pub const MAJORITY_QUORUM: usize = 3; // floor(4/2) + 1
+pub const MAX_FENCING_EPOCH: u64 = 0x07FF_FFFF;
+pub const MAX_LAMPORT_TS: u64 = 0xFFFF_FFFF;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct ResourceId {
@@ -29,11 +31,34 @@ impl ResourceId {
 
 /// Strictly monotonic 64-bit fencing token following Total Order (epoch, request_ts, node_id).
 /// Never collides even when two nodes tie on request_ts inside the same epoch.
+/// Returns `Err` if epoch/ts/node_id exceed bit bounds (prevents silent wrap-around!).
+pub fn try_compute_fencing_token(
+    epoch: u64,
+    request_ts: u64,
+    node_id: NodeId,
+) -> Result<i64, &'static str> {
+    if epoch == 0 || epoch > MAX_FENCING_EPOCH {
+        return Err("epoch out of fencing range");
+    }
+    if request_ts > MAX_LAMPORT_TS {
+        return Err("request_ts out of fencing range");
+    }
+    if !(1..=4).contains(&node_id) {
+        return Err("node_id out of cluster range 1..=4");
+    }
+    let ep = epoch as i64;
+    let ts = request_ts as i64;
+    let nid = node_id as i64;
+    Ok((ep << 36) | (ts << 4) | nid)
+}
+
 pub fn compute_fencing_token(epoch: u64, request_ts: u64, node_id: NodeId) -> i64 {
-    let ep = (epoch & 0x07FF_FFFF) as i64;
-    let ts = (request_ts & 0xFFFF_FFFF) as i64;
-    let nid = (node_id & 0x0F) as i64;
-    (ep << 36) | (ts << 4) | nid
+    try_compute_fencing_token(
+        epoch.clamp(1, MAX_FENCING_EPOCH),
+        request_ts.min(MAX_LAMPORT_TS),
+        node_id.clamp(1, 4),
+    )
+    .expect("clamped fencing token")
 }
 
 /// Deterministic lightweight hash for checking client_request_id idempotency (409 Conflict).
@@ -57,12 +82,19 @@ pub enum FaultMode {
 }
 
 impl FaultMode {
-    pub fn from_env_str(s: &str) -> Self {
+    pub fn try_from_env_str(s: &str) -> Result<Self, String> {
         match s.trim().to_uppercase().as_str() {
-            "RA_OFF" | "OFF" | "SANDBOX" => Self::RaOff,
-            "FD_LEASE" | "FD" => Self::FdLease,
-            _ => Self::StrictRa,
+            "RA_OFF" | "OFF" | "SANDBOX" => Ok(Self::RaOff),
+            "STRICT_RA" | "STRICT" => Ok(Self::StrictRa),
+            "FD_LEASE" | "FD" => Ok(Self::FdLease),
+            other => Err(format!(
+                "invalid FAULT_MODE '{other}' (expected RA_OFF | STRICT_RA | FD_LEASE)"
+            )),
         }
+    }
+
+    pub fn from_env_str(s: &str) -> Self {
+        Self::try_from_env_str(s).unwrap_or(Self::StrictRa)
     }
 }
 
@@ -74,11 +106,18 @@ pub enum CsMode {
 }
 
 impl CsMode {
-    pub fn from_env_str(s: &str) -> Self {
+    pub fn try_from_env_str(s: &str) -> Result<Self, String> {
         match s.trim().to_uppercase().as_str() {
-            "MANUAL_HOLD" | "MANUAL" => Self::ManualHold,
-            _ => Self::Auto,
+            "AUTO" => Ok(Self::Auto),
+            "MANUAL_HOLD" | "MANUAL" => Ok(Self::ManualHold),
+            other => Err(format!(
+                "invalid CS_MODE '{other}' (expected AUTO | MANUAL_HOLD)"
+            )),
         }
+    }
+
+    pub fn from_env_str(s: &str) -> Self {
+        Self::try_from_env_str(s).unwrap_or(Self::Auto)
     }
 }
 
@@ -205,12 +244,14 @@ pub struct CreateBookingAccepted {
     pub request_id: Uuid,
     pub status: JobStatus,
     pub resource: ResourceId,
+    #[serde(default)]
+    pub node_id: NodeId,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BookingJobRecord {
     pub request_id: Uuid,
-    #[serde(skip_serializing)]
+    #[serde(default, skip_serializing)]
     pub payload_hash: String,
     pub resource: ResourceId,
     pub customer_name: String,

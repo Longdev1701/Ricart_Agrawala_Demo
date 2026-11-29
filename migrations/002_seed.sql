@@ -5,15 +5,15 @@
 --   Room 2 seats A01..E08 -> IDs 41..80 (A05 = seat_id 45)
 
 INSERT INTO movies (id, title, genre, duration_minutes, poster_url) VALUES
-  (1, 'Interstellar', 'Khoa học viễn tưởng', 169, 'poster-interstellar'),
-  (2, 'Inception', 'Hành động / Tâm lý', 148, 'poster-inception'),
-  (3, 'Dune: Part Two', 'Viễn tưởng / Sử thi', 166, 'poster-dune')
-ON CONFLICT (id) DO NOTHING;
+  (1, 'Interstellar', 'Khoa học viễn tưởng', 169, '/posters/interstellar.svg'),
+  (2, 'Inception', 'Hành động / Tâm lý', 148, '/posters/inception.svg'),
+  (3, 'Dune: Part Two', 'Viễn tưởng / Sử thi', 166, '/posters/dune.svg')
+ON CONFLICT DO NOTHING;
 
 INSERT INTO rooms (id, name) VALUES
   (1, 'Phòng 1'),
   (2, 'Phòng 2')
-ON CONFLICT (id) DO NOTHING;
+ON CONFLICT DO NOTHING;
 
 -- Generate deterministic seats for Room 1 (IDs 1..40) and Room 2 (IDs 41..80)
 WITH rows AS (
@@ -32,13 +32,13 @@ INSERT INTO seats (id, room_id, label)
 SELECT local_id, 1, label FROM grid
 UNION ALL
 SELECT 40 + local_id, 2, label FROM grid
-ON CONFLICT (id) DO NOTHING;
+ON CONFLICT DO NOTHING;
 
 INSERT INTO showtimes (id, movie_id, room_id, starts_at, price_vnd) VALUES
-  (101, 1, 1, '2026-12-01 18:00:00+07', 85000),
-  (102, 2, 2, '2026-12-01 19:30:00+07', 85000),
-  (103, 3, 1, '2026-12-01 21:00:00+07', 95000)
-ON CONFLICT (id) DO NOTHING;
+  (101, 1, 1, (CURRENT_DATE + interval '1 day' + interval '18 hours') AT TIME ZONE 'Asia/Ho_Chi_Minh', 85000),
+  (102, 2, 2, (CURRENT_DATE + interval '1 day' + interval '19 hours 30 minutes') AT TIME ZONE 'Asia/Ho_Chi_Minh', 85000),
+  (103, 3, 1, (CURRENT_DATE + interval '1 day' + interval '21 hours') AT TIME ZONE 'Asia/Ho_Chi_Minh', 95000)
+ON CONFLICT DO NOTHING;
 
 -- Synchronize identity sequences so future inserts never collide with seeded IDs
 SELECT setval(pg_get_serial_sequence('movies', 'id'), COALESCE((SELECT MAX(id) FROM movies), 1), true);

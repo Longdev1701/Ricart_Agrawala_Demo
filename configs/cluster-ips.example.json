@@ -1,0 +1,12 @@
+{
+  "run_id": "demo-001",
+  "fault_mode": "STRICT_RA",
+  "nodes": {
+    "1": "192.168.1.101",
+    "2": "192.168.1.102",
+    "3": "192.168.1.103",
+    "4": "192.168.1.104"
+  },
+  "monitor": "192.168.1.105",
+  "notes": "Copy or pass these IPs to .\\scripts\\gen-env.ps1 (or connect directly on the Web UI without .env)."
+}
