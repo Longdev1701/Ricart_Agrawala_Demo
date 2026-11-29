@@ -24,6 +24,10 @@ impl From<State> for RaStateLabel {
 pub struct ActiveRequest {
     pub id: Uuid,
     pub ts: u64,
+    /// Epoch in which this request was originally created (for validating in-flight replies
+    /// from continuously-alive peers across epoch transitions).
+    pub origin_epoch: u64,
+    /// Latest epoch in which this request is active.
     pub epoch: u64,
     pub message_ids: HashMap<NodeId, Uuid>,
     /// Distinct peers that still owe us a REPLY (never a raw integer counter).
@@ -71,7 +75,12 @@ pub enum DecisionEntry {
 #[derive(Debug, Clone)]
 pub enum Action {
     SendRequest(RaRequest),
-    SendReply(RaReply),
+    /// `is_replay == true` when served from DecisionCache so transport does not emit a
+    /// duplicate `EventKind::ReplySent` telemetry event.
+    SendReply {
+        reply: RaReply,
+        is_replay: bool,
+    },
     SendRejoinRequired {
         to: NodeId,
         current_epoch: u64,
