@@ -18,13 +18,27 @@ use serde_json::json;
 use shared::MonitorConfig;
 use sqlx::postgres::PgPoolOptions;
 use state::MonitorState;
-use std::net::SocketAddr;
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tower_http::cors::CorsLayer;
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::info;
+
+static MONITOR_SELF_IPS: OnceLock<HashSet<IpAddr>> = OnceLock::new();
+
+fn is_monitor_host_ip(ip: IpAddr) -> bool {
+    let canonical = ip.to_canonical();
+    if canonical.is_loopback() {
+        return true;
+    }
+    MONITOR_SELF_IPS
+        .get()
+        .map(|ips| ips.contains(&canonical))
+        .unwrap_or(false)
+}
 
 async fn api_not_found() -> (StatusCode, Json<serde_json::Value>) {
     (
@@ -33,7 +47,7 @@ async fn api_not_found() -> (StatusCode, Json<serde_json::Value>) {
     )
 }
 
-/// Strictly locks Monitor Dashboard UI & control APIs to Laptop 5 localhost (127.0.0.1 / ::1).
+/// Strictly locks Monitor Dashboard UI & control APIs to Laptop 5 itself (localhost OR Laptop 5's own IP).
 /// LAN Node laptops (1..4) may ONLY call `/health`, `/internal/*`, `/api/cluster/info`,
 /// `/api/sync/time`, and `/ws/sync` — they CANNOT open or control the Monitor Dashboard.
 async fn require_localhost_for_dashboard(
@@ -48,7 +62,7 @@ async fn require_localhost_for_dashboard(
         || path == "/api/sync/time"
         || path == "/ws/sync";
 
-    if lan_allowed || addr.ip().is_loopback() {
+    if lan_allowed || is_monitor_host_ip(addr.ip()) {
         return next.run(req).await;
     }
 
@@ -195,6 +209,22 @@ async fn main() {
         .await
         .expect("bind monitor listener");
     let lan_urls = connectivity::detect_lan_urls(&bind_addr);
+    let self_ips: HashSet<IpAddr> = lan_urls
+        .iter()
+        .filter_map(|u| {
+            let host_port = u
+                .strip_prefix("http://")
+                .or_else(|| u.strip_prefix("https://"))
+                .unwrap_or(u);
+            let host = host_port
+                .rsplit_once(':')
+                .map(|(h, _)| h)
+                .unwrap_or(host_port);
+            host.trim_matches(['[', ']']).parse::<IpAddr>().ok()
+        })
+        .map(|ip| ip.to_canonical())
+        .collect();
+    let _ = MONITOR_SELF_IPS.set(self_ips);
     info!(
         "Distributed Cinema Monitor + Storage Gateway listening on {} (LAN: {:?}, PG pool max={})",
         bind_addr, lan_urls, max_conns
