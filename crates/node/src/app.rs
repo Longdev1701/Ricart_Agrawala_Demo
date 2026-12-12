@@ -654,7 +654,11 @@ pub fn emit_sent_event(
             Some(r.request_id),
             Some(r.receiver_id),
             Some(r.message_id),
-            serde_json::json!({ "in_reply_to": r.in_reply_to }),
+            serde_json::json!({
+                "in_reply_to": r.in_reply_to,
+                "request_ts": r.request_ts,
+                "reply_clock": r.clock,
+            }),
         );
     }
 }

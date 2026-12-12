@@ -897,11 +897,13 @@ pub async fn internal_ra_reply(
                     clk,
                     "RECV_REPLY",
                     format!(
-                        "N{} ──▶ N{} (#{}:{}) | {}",
+                        "N{} ──▶ N{} (#{}:{} | ts={} | rep_clk={}) | {}",
                         reply.sender_id,
                         state.node_id(),
                         reply.resource.showtime_id,
                         reply.resource.seat_id,
+                        reply.request_ts,
+                        reply.clock,
                         progress_text.unwrap_or_else(|| format!("clk={clk}"))
                     ),
                 );

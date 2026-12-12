@@ -471,19 +471,29 @@ pub async fn run_booking_job(
             j.updated_at = chrono::Utc::now();
         }
     }
-    let expected_now = {
+    let (expected_now, ok_peers_str) = {
         let jobs = lock_or_recover(&state.jobs);
         jobs.get(&request_id)
-            .map(|j| (j.replies_received, j.replies_expected))
-            .unwrap_or((0, 0))
+            .map(|j| {
+                let ok_s = j
+                    .received_peers
+                    .iter()
+                    .map(|id| format!("N{id}"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                ((j.replies_received, j.replies_expected), ok_s)
+            })
+            .unwrap_or(((0, 0), String::new()))
     };
     state.push_local_log(
         clk_enter,
         "ENTER_CS",
         format!(
-            "ĐỦ {}/{} REPLY → VÀO VÙNG GĂNG (HELD) #{} ({} ghế, Fence #{}, mode={:?})",
+            "ĐỦ {}/{} REPLY [OK:{}] (ts={}) → VÀO VÙNG GĂNG (HELD) #{} ({} ghế, Fence #{}, mode={:?})",
             expected_now.0,
             expected_now.1,
+            ok_peers_str,
+            request_ts,
             res_label,
             resources.len(),
             fencing_token,

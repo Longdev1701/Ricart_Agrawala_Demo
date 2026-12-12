@@ -56,6 +56,10 @@ export interface ObservedNode {
   state: string;
   active_resource?: { showtime_id: number; seat_id: number } | null;
   request_ts?: number | null;
+  replies_received?: number;
+  replies_expected?: number;
+  received_peers?: number[];
+  pending_peers?: number[];
 }
 
 export interface RunSnapshot {
