@@ -64,6 +64,7 @@ export interface BookingJobRecord {
   ticket?: TicketDto | null;
   tickets?: TicketDto[];
   taken_seats?: string[];
+  double_booked_seats?: string[];
   error_code?: string | null;
   updated_at?: string;
 }
@@ -91,8 +92,10 @@ export interface ResourceStatusDto {
   state: "RELEASED" | "WANTED" | "HELD";
   active_request_id?: string | null;
   request_ts?: number | null;
+  received_peers?: number[];
   pending_peers: number[];
   deferred_peers: number[];
+  contention_detected?: boolean;
   lease_remaining_ms?: number | null;
 }
 

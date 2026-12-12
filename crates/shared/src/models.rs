@@ -336,6 +336,9 @@ pub struct BookingJobRecord {
     /// Exact seat labels already booked when an atomic group is rejected as SEAT_TAKEN.
     #[serde(default)]
     pub taken_seats: Vec<String>,
+    /// Seat labels that suffered concurrent DOUBLE_BOOKED collision in RA_OFF mode.
+    #[serde(default)]
+    pub double_booked_seats: Vec<String>,
     pub error_code: Option<String>,
     pub updated_at: DateTime<Utc>,
 }
@@ -366,8 +369,12 @@ pub struct ResourceStatusDto {
     pub state: RaStateLabel,
     pub active_request_id: Option<Uuid>,
     pub request_ts: Option<u64>,
+    #[serde(default)]
+    pub received_peers: Vec<NodeId>,
     pub pending_peers: Vec<NodeId>,
     pub deferred_peers: Vec<NodeId>,
+    #[serde(default)]
+    pub contention_detected: bool,
     pub lease_remaining_ms: Option<u64>,
 }
 

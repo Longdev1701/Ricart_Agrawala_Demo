@@ -8,13 +8,17 @@ mod storage_api;
 mod sync_hub;
 mod ws;
 
+use axum::extract::{ConnectInfo, Request};
 use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{any, get, post};
 use axum::{Json, Router};
 use serde_json::json;
 use shared::MonitorConfig;
 use sqlx::postgres::PgPoolOptions;
 use state::MonitorState;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,6 +31,52 @@ async fn api_not_found() -> (StatusCode, Json<serde_json::Value>) {
         StatusCode::NOT_FOUND,
         Json(json!({ "error": "ENDPOINT_NOT_FOUND" })),
     )
+}
+
+/// Strictly locks Monitor Dashboard UI & control APIs to Laptop 5 localhost (127.0.0.1 / ::1).
+/// LAN Node laptops (1..4) may ONLY call `/health`, `/internal/*`, `/api/cluster/info`,
+/// `/api/sync/time`, and `/ws/sync` — they CANNOT open or control the Monitor Dashboard.
+async fn require_localhost_for_dashboard(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let path = req.uri().path();
+    let lan_allowed = path == "/health"
+        || path.starts_with("/internal/")
+        || path == "/api/cluster/info"
+        || path == "/api/sync/time"
+        || path == "/ws/sync";
+
+    if lan_allowed || addr.ip().is_loopback() {
+        return next.run(req).await;
+    }
+
+    if path.starts_with("/api/") || path.starts_with("/ws/") {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "MONITOR_DASHBOARD_LOCALHOST_ONLY",
+                "message": "Chỉ máy Monitor (Laptop 5 / localhost) mới được truy cập Dashboard. Máy Node chỉ chạy Booking Client."
+            })),
+        )
+            .into_response();
+    }
+
+    (
+        StatusCode::FORBIDDEN,
+        Html(
+            "<!doctype html><html lang=\"vi\"><head><meta charset=\"utf-8\"><title>403 — Chỉ dành cho máy Monitor</title>\
+            <style>body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}\
+            .box{max-width:520px;background:#1e293b;border:1px solid #ef4444;border-radius:12px;padding:24px;text-align:center}\
+            h1{color:#f87171;margin:0 0 12px;font-size:20px}p{line-height:1.5;color:#cbd5e1;font-size:14px}</style></head>\
+            <body><div class=\"box\"><h1>403 Forbidden — Đã khóa truy cập Dashboard</h1>\
+            <p>Chỉ máy <b>Monitor (Laptop 5 — localhost)</b> mới có quyền mở và điều khiển Monitor Dashboard.</p>\
+            <p>Các máy <b>Node (Laptop 1–4)</b> chỉ được sử dụng giao diện <b>Booking Client (cổng 8080)</b>.</p>\
+            </div></body></html>",
+        ),
+    )
+        .into_response()
 }
 
 #[tokio::main]
@@ -131,9 +181,15 @@ async fn main() {
         if p.exists() {
             let index = p.join("index.html");
             router = router.fallback_service(ServeDir::new(p).fallback(ServeFile::new(index)));
-            info!("Serving Monitor Dashboard static UI from {}", dir);
+            info!(
+                "Serving Monitor Dashboard static UI from {} (LOCALHOST ONLY)",
+                dir
+            );
         }
     }
+
+    // Apply localhost-only guard across ALL routes including static UI fallback
+    router = router.layer(middleware::from_fn(require_localhost_for_dashboard));
 
     let listener = tokio::net::TcpListener::bind(&bind_addr)
         .await

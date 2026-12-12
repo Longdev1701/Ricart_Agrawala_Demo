@@ -25,7 +25,17 @@ pub struct ObservedNode {
     pub active_members: Vec<NodeId>,
     pub state: String,
     pub active_resource: Option<ResourceId>,
+    #[serde(default)]
+    pub active_resources: Vec<ResourceId>,
     pub request_ts: Option<u64>,
+    #[serde(default)]
+    pub replies_received: usize,
+    #[serde(default)]
+    pub replies_expected: usize,
+    #[serde(default)]
+    pub received_peers: Vec<NodeId>,
+    #[serde(default)]
+    pub pending_peers: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -184,7 +194,12 @@ impl RunProjection {
                 active_members: vec![1, 2, 3, 4],
                 state: "RELEASED".into(),
                 active_resource: None,
+                active_resources: Vec::new(),
                 request_ts: None,
+                replies_received: 0,
+                replies_expected: 3,
+                received_peers: Vec::new(),
+                pending_peers: Vec::new(),
             });
         node.epoch = node.epoch.max(ev.epoch);
         node.clock = node.clock.max(ev.clock);
@@ -221,6 +236,12 @@ impl RunProjection {
                             .get("request_ts")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(ev.clock);
+                        let expected = ev
+                            .data
+                            .get("expected_replies")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as usize)
+                            .unwrap_or(3);
                         let ov = self.overlays.entry(res).or_default();
                         if !ov.wanted_by.iter().any(|w| w.request_id == req_id) {
                             ov.wanted_by.push(WaiterOverlay {
@@ -228,6 +249,18 @@ impl RunProjection {
                                 request_ts: ts,
                                 request_id: req_id,
                             });
+                        }
+                        if let Some(obs) = self.nodes.get_mut(&ev.node_id) {
+                            let pending: Vec<NodeId> = obs
+                                .active_members
+                                .iter()
+                                .copied()
+                                .filter(|&id| id != ev.node_id)
+                                .collect();
+                            obs.replies_received = 0;
+                            obs.replies_expected = expected;
+                            obs.received_peers.clear();
+                            obs.pending_peers = pending;
                         }
                         recompute_node_id = Some(ev.node_id);
                     }
@@ -260,6 +293,39 @@ impl RunProjection {
                 if let Some(mid) = ev.message_id {
                     insert_min_vertex(&mut self.rep_recv, mid, vertex);
                     self.dag_dirty = true;
+                }
+                if let Some(obs) = self.nodes.get_mut(&ev.node_id) {
+                    if let Some(rec_arr) = ev.data.get("received_peers").and_then(|v| v.as_array())
+                    {
+                        obs.received_peers = rec_arr
+                            .iter()
+                            .filter_map(|x| x.as_u64().map(|n| n as NodeId))
+                            .collect();
+                        obs.replies_received = obs.received_peers.len();
+                    } else if let Some(pid) = ev.peer_id {
+                        if !obs.received_peers.contains(&pid) {
+                            obs.received_peers.push(pid);
+                            obs.received_peers.sort_unstable();
+                        }
+                        obs.replies_received = obs.received_peers.len();
+                    }
+                    if let Some(pend_arr) = ev.data.get("pending_peers").and_then(|v| v.as_array())
+                    {
+                        obs.pending_peers = pend_arr
+                            .iter()
+                            .filter_map(|x| x.as_u64().map(|n| n as NodeId))
+                            .collect();
+                    } else if let Some(pid) = ev.peer_id {
+                        obs.pending_peers.retain(|&x| x != pid);
+                    }
+                    if let Some(exp) = ev
+                        .data
+                        .get("replies_expected")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize)
+                    {
+                        obs.replies_expected = exp;
+                    }
                 }
             }
             EventKind::EnterCs => {
@@ -378,7 +444,11 @@ impl RunProjection {
                             if !active_set.contains(nid) {
                                 obs.state = "RELEASED".into();
                                 obs.active_resource = None;
+                                obs.active_resources.clear();
                                 obs.request_ts = None;
+                                obs.replies_received = 0;
+                                obs.received_peers.clear();
+                                obs.pending_peers.clear();
                             }
                         }
                     }
@@ -407,27 +477,40 @@ impl RunProjection {
         let mut next_state = "RELEASED".to_string();
         let mut next_res = None;
         let mut next_ts = None;
+        let mut all_active: Vec<ResourceId> = Vec::new();
         for (&r, ov) in &self.overlays {
             if let Some(h) = &ov.held_by {
                 if h.node_id == nid {
-                    next_state = "HELD".into();
-                    next_res = Some(r);
-                    next_ts = Some(h.request_ts);
-                    break;
+                    all_active.push(r);
+                    if next_state != "HELD" {
+                        next_state = "HELD".into();
+                        next_res = Some(r);
+                        next_ts = Some(h.request_ts);
+                    }
+                    continue;
                 }
             }
-            if next_state != "WANTED" {
-                if let Some(w) = ov.wanted_by.iter().find(|w| w.node_id == nid) {
+            if let Some(w) = ov.wanted_by.iter().find(|w| w.node_id == nid) {
+                all_active.push(r);
+                if next_state == "RELEASED" {
                     next_state = "WANTED".into();
                     next_res = Some(r);
                     next_ts = Some(w.request_ts);
                 }
             }
         }
+        all_active.sort_unstable();
+        all_active.dedup();
         if let Some(obs) = self.nodes.get_mut(&nid) {
-            obs.state = next_state;
+            obs.state = next_state.clone();
             obs.active_resource = next_res;
+            obs.active_resources = all_active;
             obs.request_ts = next_ts;
+            if next_state == "RELEASED" {
+                obs.replies_received = 0;
+                obs.received_peers.clear();
+                obs.pending_peers.clear();
+            }
         }
     }
 

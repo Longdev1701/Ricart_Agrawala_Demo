@@ -922,10 +922,11 @@ pub async fn internal_sandbox_book(
             .into_response();
     }
 
+    let mut total_mode_success: i64 = 0;
     if outcome == "SUCCESS" {
         // Bug #43: Check actual success count for this (run_id, mode, showtime_id, seat_id)
         // so WS broadcasts accurate DOUBLE_BOOKED vs SOLD!
-        let total_mode_success: i64 = sqlx::query_scalar(
+        total_mode_success = sqlx::query_scalar(
             "SELECT COUNT(*) FROM sandbox_attempts
              WHERE run_id = $1 AND mode = $2 AND showtime_id = $3 AND seat_id = $4 AND outcome = 'SUCCESS'",
         )
@@ -959,6 +960,8 @@ pub async fn internal_sandbox_book(
         Json(StorageSandboxResponse {
             attempt_id: req.attempt_id,
             outcome: outcome.into(),
+            double_booked: outcome == "SUCCESS" && total_mode_success > 1,
+            success_count: total_mode_success,
         }),
     )
         .into_response()

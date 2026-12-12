@@ -279,6 +279,10 @@ pub struct StorageSandboxRequest {
 pub struct StorageSandboxResponse {
     pub attempt_id: Uuid,
     pub outcome: String, // "SUCCESS" | "REJECTED" | "ERROR"
+    #[serde(default)]
+    pub double_booked: bool,
+    #[serde(default)]
+    pub success_count: i64,
 }
 
 // ================= 2-TIER DEMO CONTROL & TEST MODE CONTRACTS =================
