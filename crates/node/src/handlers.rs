@@ -1692,7 +1692,7 @@ pub async fn internal_test_sandbox_book(
             showtime_id: req.showtime_id,
             seat_id: req.seat_id,
             node_id: state.node_id(),
-            read_delay_ms: req.read_delay_ms.min(10_000),
+            read_delay_ms: req.read_delay_ms.min(60_000),
             use_read_barrier: req.use_read_barrier,
             expected_participants: req.expected_participants,
         };
@@ -1780,7 +1780,13 @@ pub async fn internal_test_sandbox_book(
 
     let notifier_guard = state.acquire_ready_notifier(attempt_id);
     let wait_started = Instant::now();
-    let max_wait = Duration::from_secs(15);
+    let max_wait = Duration::from_millis(
+        req.read_delay_ms
+            .min(60_000)
+            .saturating_mul(4)
+            .saturating_add(15_000)
+            .max(15_000),
+    );
 
     let enter_acts = loop {
         let notified = notifier_guard.notify.notified();
@@ -1865,7 +1871,7 @@ pub async fn internal_test_sandbox_book(
         showtime_id: req.showtime_id,
         seat_id: req.seat_id,
         node_id: state.node_id(),
-        read_delay_ms: req.read_delay_ms.min(10_000),
+        read_delay_ms: req.read_delay_ms.min(60_000),
         use_read_barrier: false,
         expected_participants: None,
     };

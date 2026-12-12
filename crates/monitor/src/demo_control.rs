@@ -282,6 +282,8 @@ pub struct SandboxTriggerRequest {
     pub mode: String, // strictly "RA_ON" | "RA_OFF"
     pub showtime_id: Option<i64>,
     pub seat_id: Option<i64>,
+    #[serde(default)]
+    pub cs_hold_ms: Option<u64>,
 }
 
 /// Triggers parallel sandbox booking attempts across connected Laptops 1..4 to prove TC17 vs TC18 live!
@@ -399,6 +401,18 @@ pub async fn demo_sandbox_run(
     }
 
     let participant_count = online_peers.len();
+    let hold_ms = req
+        .cs_hold_ms
+        .unwrap_or_else(|| state.current_cs_hold_ms.load(Ordering::Relaxed))
+        .min(60_000);
+    let per_node_timeout_ms = if mode == "RA_ON" {
+        hold_ms
+            .saturating_mul(participant_count.max(1) as u64)
+            .saturating_add(15_000)
+            .clamp(16_000, 300_000)
+    } else {
+        hold_ms.saturating_add(15_000).clamp(16_000, 120_000)
+    };
     let mut handles = Vec::new();
     for (nid, url) in online_peers {
         let http = state.http.clone();
@@ -410,7 +424,7 @@ pub async fn demo_sandbox_run(
             mode: mode.into(),
             showtime_id,
             seat_id,
-            read_delay_ms: 120,
+            read_delay_ms: hold_ms,
             use_read_barrier: use_read_barrier && participant_count >= 2,
             expected_participants: Some(participant_count),
         };
@@ -419,7 +433,7 @@ pub async fn demo_sandbox_run(
                 .post(&endpoint)
                 .header(INTERNAL_TOKEN_HEADER, &token)
                 .json(&payload)
-                .timeout(Duration::from_secs(16))
+                .timeout(Duration::from_millis(per_node_timeout_ms))
                 .send()
                 .await;
             let outcome = match res {

@@ -690,6 +690,7 @@ export default function App() {
     if (sandboxMode === "RA_OFF") {
       [1, 2, 3, 4].forEach((id) => flashPacket(id, "STORAGE", "DB"));
     }
+    const holdMs = Math.round(Math.min(60, Math.max(0, parseFloat(csHoldSec) || 0)) * 1000);
     try {
       const r = await fetch("/api/demo/sandbox-run", {
         method: "POST",
@@ -697,7 +698,8 @@ export default function App() {
         body: JSON.stringify({
           mode: sandboxMode,
           showtime_id: showtimeId,
-          seat_id: firstAvailableSeat.seat_id
+          seat_id: firstAvailableSeat.seat_id,
+          cs_hold_ms: holdMs
         })
       });
       const d = await r.json().catch(() => ({}));

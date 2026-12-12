@@ -895,8 +895,9 @@ pub async fn internal_sandbox_book(
             // Clean up barrier after release/timeout so future rounds don't reuse stale counts (#44)
             state.sandbox_barriers.lock().await.remove(&key);
         }
-    } else if req.read_delay_ms > 0 {
-        tokio::time::sleep(Duration::from_millis(req.read_delay_ms.min(10_000))).await;
+    }
+    if req.read_delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(req.read_delay_ms.min(60_000))).await;
     }
 
     let outcome = if existing == 0 { "SUCCESS" } else { "REJECTED" };

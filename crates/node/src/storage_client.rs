@@ -238,10 +238,11 @@ impl StorageClient {
         &self,
         req: &StorageSandboxRequest,
     ) -> Result<StorageSandboxResponse, String> {
+        let timeout_ms = req.read_delay_ms.min(60_000).saturating_add(10_000);
         self.post_json(
             "/internal/storage/sandbox-book",
             req,
-            Duration::from_secs(8),
+            Duration::from_millis(timeout_ms),
         )
         .await
     }
