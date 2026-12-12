@@ -654,11 +654,7 @@ pub fn emit_sent_event(
             Some(r.request_id),
             Some(r.receiver_id),
             Some(r.message_id),
-            serde_json::json!({
-                "in_reply_to": r.in_reply_to,
-                "request_ts": r.request_ts,
-                "reply_clock": r.clock,
-            }),
+            serde_json::json!({ "in_reply_to": r.in_reply_to }),
         );
     }
 }
@@ -674,12 +670,12 @@ fn print_terminal_log(
     let color = match kind {
         "SEND_REQ" | "RETRY_REQ" => "\x1b[36m",
         "RECV_REPLY" => "\x1b[35m",
-        "SEND_REPLY" | "FAST_REPLY" | "RETRY_REP" => "\x1b[95m",
+        "SEND_REPLY" | "RETRY_REP" => "\x1b[95m",
         "DEFER" => "\x1b[33m",
         "ENTER_CS" => "\x1b[92m",
         "EXIT_CS" => "\x1b[32m",
         "SUCCESS" | "RA_ON_OK" => "\x1b[92m",
-        "SEAT_TAKEN" | "DOUBLE_BOOKED" | "FENCING_REJ" | "LEASE_EXP" => "\x1b[91m",
+        "SEAT_TAKEN" | "FENCING_REJ" | "LEASE_EXP" => "\x1b[91m",
         "FAULT_DEAD" | "FAULT_INJ" => "\x1b[91m",
         "BLOCKED" => "\x1b[91m",
         "FD_SUSPECT" | "EPOCH_CHG" | "JOIN_ACK" | "REJOIN_REQ" | "JOIN_SENT" | "JOIN_ERR" => {

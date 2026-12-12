@@ -308,7 +308,6 @@ pub async fn create_booking(
             ticket: None,
             tickets: Vec::new(),
             taken_seats: Vec::new(),
-            double_booked_seats: Vec::new(),
             error_code: None,
             updated_at: chrono::Utc::now(),
         };
@@ -389,12 +388,6 @@ pub async fn node_status(State(state): State<Arc<AppState>>) -> Json<NodeStatusD
             .resources
             .iter()
             .map(|(&resource, rs)| {
-                let mut received = rs
-                    .active
-                    .as_ref()
-                    .map(|a| a.received.iter().copied().collect::<Vec<_>>())
-                    .unwrap_or_default();
-                received.sort();
                 let mut pending = rs
                     .active
                     .as_ref()
@@ -408,14 +401,8 @@ pub async fn node_status(State(state): State<Arc<AppState>>) -> Json<NodeStatusD
                     state: rs.current_state().into(),
                     active_request_id: rs.active.as_ref().map(|a| a.id),
                     request_ts: rs.active.as_ref().map(|a| a.ts),
-                    received_peers: received,
                     pending_peers: pending,
                     deferred_peers: deferred,
-                    contention_detected: rs
-                        .active
-                        .as_ref()
-                        .map(|a| a.contention_detected)
-                        .unwrap_or(false),
                     lease_remaining_ms: deadlines
                         .get(&resource)
                         .map(|dl| dl.saturating_duration_since(Instant::now()).as_millis() as u64),
@@ -789,31 +776,18 @@ pub async fn internal_ra_request(
                     ),
                 );
             } else if sent_new_reply {
-                let is_fast_path = local_state_desc == "RELEASED";
                 state.push_local_log(
                     clk,
-                    if is_fast_path { "FAST_REPLY" } else { "SEND_REPLY" },
-                    if is_fast_path {
-                        format!(
-                            "Nhận REQUEST(ts={}) từ N{} (#{}:{}) → KHÔNG TRÙNG (RELEASED) → FAST REPLY ──▶ N{}",
-                            req.request_ts,
-                            req.sender_id,
-                            req.resource.showtime_id,
-                            req.resource.seat_id,
-                            req.sender_id
-                        )
-                    } else {
-                        format!(
-                            "Nhận REQUEST(ts={}) từ N{} (#{}:{}) → TRÙNG GHẾ ({}) nhưng N{} ưu tiên hơn → NHƯỜNG REPLY ──▶ N{}",
-                            req.request_ts,
-                            req.sender_id,
-                            req.resource.showtime_id,
-                            req.resource.seat_id,
-                            local_state_desc,
-                            req.sender_id,
-                            req.sender_id
-                        )
-                    },
+                    "SEND_REPLY",
+                    format!(
+                        "Nhận REQUEST(ts={}) từ N{} (#{}:{}) → đang {} → TRẢ REPLY NGAY ──▶ N{}",
+                        req.request_ts,
+                        req.sender_id,
+                        req.resource.showtime_id,
+                        req.resource.seat_id,
+                        local_state_desc,
+                        req.sender_id
+                    ),
                 );
             }
             state.dispatch_actions(run_id, actions);
@@ -923,13 +897,11 @@ pub async fn internal_ra_reply(
                     clk,
                     "RECV_REPLY",
                     format!(
-                        "N{} ──▶ N{} (#{}:{} | ts={} | rep_clk={}) | {}",
+                        "N{} ──▶ N{} (#{}:{}) | {}",
                         reply.sender_id,
                         state.node_id(),
                         reply.resource.showtime_id,
                         reply.resource.seat_id,
-                        reply.request_ts,
-                        reply.clock,
                         progress_text.unwrap_or_else(|| format!("clk={clk}"))
                     ),
                 );

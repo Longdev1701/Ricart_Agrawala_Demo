@@ -135,47 +135,19 @@ function formatEventSummary(e: TelemetryEvent): { actor: string; detail: string 
   const d = e.data || {};
   switch (e.kind) {
     case "REQUEST_CREATED":
-      return { actor: `N${e.node_id}→ALL`, detail: `${res}Tạo REQUEST(ts=${d.request_ts ?? e.clock}) • cần ${d.expected_replies ?? 3} REPLY` };
+      return { actor: `N${e.node_id}→ALL`, detail: `${res}Tạo yêu cầu đặt vé (ts=${d.request_ts ?? e.clock}, cần ${d.expected_replies ?? 3} REPLY)` };
     case "REQUEST_SENT":
       return { actor: `N${e.node_id}→N${e.peer_id ?? "?"}`, detail: `${res}Gửi REQUEST(ts=${d.request_ts ?? e.clock})` };
     case "REQUEST_RECEIVED":
       return { actor: `N${e.peer_id ?? "?"}→N${e.node_id}`, detail: `${res}Nhận REQUEST(ts=${d.request_ts ?? e.clock})` };
-    case "REPLY_DEFERRED": {
-      const ownInfo = d.own_state
-        ? `đang ${String(d.own_state)}${d.own_ts != null ? `(ts=${d.own_ts})` : ""}`
-        : "đang HELD/WANTED";
-      return {
-        actor: `N${e.node_id} DEFER N${e.peer_id ?? "?"}`,
-        detail: `${res}TRÙNG GHẾ (${ownInfo}) → HOÃN REPLY cho N${e.peer_id ?? "?"}(ts=${d.request_ts ?? "?"})${d.deferred_count != null ? ` [Hàng hoãn: ${d.deferred_count}]` : ""}`
-      };
-    }
+    case "REPLY_DEFERRED":
+      return { actor: `N${e.node_id} DEFER N${e.peer_id ?? "?"}`, detail: `${res}Hoãn (DEFER) REPLY cho N${e.peer_id ?? "?"}` };
     case "REPLY_SENT":
-      return {
-        actor: `N${e.node_id}→N${e.peer_id ?? "?"}`,
-        detail: `${res}Trả REPLY cho N${e.peer_id ?? "?"}${d.request_ts != null ? ` (req_ts=${d.request_ts})` : ""}`
-      };
-    case "REPLY_RECEIVED": {
-      const gotArr = Array.isArray(d.received_peers) ? (d.received_peers as number[]).map((p) => `N${p}`).join(",") : "";
-      const pendArr = Array.isArray(d.pending_peers) ? (d.pending_peers as number[]).map((p) => `N${p}`).join(",") : "";
-      const prog =
-        d.replies_received != null && d.replies_expected != null
-          ? ` | REPLY ${d.replies_received}/${d.replies_expected} [OK:${gotArr || "—"}${pendArr ? ` | Chờ:${pendArr}` : " → ĐỦ PHIẾU!"}]`
-          : "";
-      const tsTxt = d.request_ts != null ? ` (ts=${d.request_ts})` : "";
-      return { actor: `N${e.peer_id ?? "?"}→N${e.node_id}`, detail: `${res}Nhận REPLY từ N${e.peer_id ?? "?"}${tsTxt}${prog}` };
-    }
-    case "ENTER_CS": {
-      const gotArr = Array.isArray(d.received_peers) ? (d.received_peers as number[]).map((p) => `N${p}`).join(",") : "";
-      const repInfo =
-        d.replies_received != null && d.replies_expected != null
-          ? ` • Đủ ${d.replies_received}/${d.replies_expected} REPLY${gotArr ? ` [${gotArr}]` : ""}`
-          : "";
-      const tag = d.contention_detected === true ? " • TRÙNG GHẾ (RA)" : d.contention_detected === false ? " • KHÔNG TRÙNG (Fast-Path)" : "";
-      return {
-        actor: `N${e.node_id}→PG`,
-        detail: `${res}Vào CS (HELD) • ts=${d.request_ts ?? e.clock}${repInfo}${tag} • Fence #${d.fencing_token ?? 0}`
-      };
-    }
+      return { actor: `N${e.node_id}→N${e.peer_id ?? "?"}`, detail: `${res}Trả REPLY cho N${e.peer_id ?? "?"}` };
+    case "REPLY_RECEIVED":
+      return { actor: `N${e.peer_id ?? "?"}→N${e.node_id}`, detail: `${res}Nhận REPLY từ N${e.peer_id ?? "?"}` };
+    case "ENTER_CS":
+      return { actor: `N${e.node_id}→PG`, detail: `${res}Vào CS (HELD) • Fence #${d.fencing_token ?? 0} → gọi Storage :8090` };
     case "EXIT_CS":
       return { actor: `N${e.node_id}`, detail: `${res}Thoát CS (RELEASED) • xả ${d.deferred_count ?? 0} deferred REPLY` };
     case "LEASE_EXPIRED":
@@ -993,30 +965,11 @@ export default function App() {
               </div>
               <div className="cs-banner mono">
                 <span>
-                  {(() => {
-                    const activeSeats = seats.filter((s) => s.ra_overlay.held_by || s.ra_overlay.wanted_by.length > 0);
-                    if (activeSeats.length > 0) {
-                      const lanes = activeSeats.map((s) => {
-                        const h = s.ra_overlay.held_by
-                          ? `HELD N${s.ra_overlay.held_by.node_id}(ts=${s.ra_overlay.held_by.request_ts})`
-                          : "";
-                        const w =
-                          s.ra_overlay.wanted_by.length > 0
-                            ? `WAIT ${s.ra_overlay.wanted_by.map((x) => `N${x.node_id}(ts=${x.request_ts})`).join(",")}`
-                            : "";
-                        const isConflict = (s.ra_overlay.held_by ? 1 : 0) + s.ra_overlay.wanted_by.length >= 2;
-                        return `[${s.label}${isConflict ? "·TRÙNG" : ""}: ${[h, w].filter(Boolean).join(" | ")}]`;
-                      });
-                      return `CS song song (${activeSeats.length} ghế): ${lanes.join(" • ")}`;
-                    }
-                    if (heldNodes.length > 0) {
-                      return `HELD: ${heldNodes.map((n) => `N${n.node_id}(ts=${n.request_ts ?? n.clock})`).join(", ")}${wantedNodes.length ? ` → WAIT: ${wantedNodes.map((n) => `N${n.node_id}(ts=${n.request_ts ?? n.clock})`).join(", ")}` : ""}`;
-                    }
-                    if (wantedNodes.length > 0) {
-                      return `WANTED: ${wantedNodes.map((n) => `N${n.node_id}(ts=${n.request_ts ?? n.clock})`).join(", ")}`;
-                    }
-                    return "Sẵn sàng quan sát tranh chấp P2P realtime từ 4 Booking Node!";
-                  })()}
+                  {heldNodes.length > 0
+                    ? `HELD: ${heldNodes.map((n) => `N${n.node_id}`).join(", ")}${wantedNodes.length ? ` → WAIT: ${wantedNodes.map((n) => `N${n.node_id}(${n.request_ts ?? n.clock},${n.node_id})`).join(", ")}` : ""}`
+                    : wantedNodes.length > 0
+                    ? `WANTED: ${wantedNodes.map((n) => `N${n.node_id}(${n.request_ts ?? n.clock},${n.node_id})`).join(", ")}`
+                    : "Sẵn sàng quan sát tranh chấp P2P realtime từ 4 Booking Node!"}
                 </span>
                 {heldNodes.length > 0 && (
                   <button type="button" className="btn success" style={{ padding: "1.5px 7px", fontSize: 10 }} disabled={csBusy} onClick={() => applyCsConfig(true)}>
@@ -1237,7 +1190,7 @@ export default function App() {
               </div>
               <div className="table-wrap">
                 <table>
-                  <thead><tr><th>Định danh / IP</th><th>Ep·Clk</th><th>ts</th><th>Ghế</th><th>REPLY (OK / Chờ)</th><th>RA State</th><th>Fault / HB</th></tr></thead>
+                  <thead><tr><th>Định danh / IP</th><th>Ep</th><th>Clk</th><th>Res</th><th>RA State</th><th>Fault / HB</th></tr></thead>
                   <tbody>
                     {[1, 2, 3, 4].map((i) => {
                       const n = snapshot?.nodes.find((x) => x.node_id === i);
@@ -1256,21 +1209,7 @@ export default function App() {
                           ? `OFF • ${raSt}`
                           : "OFF"
                         : raSt;
-                      const resList = n?.active_resources && n.active_resources.length > 0
-                        ? n.active_resources
-                        : n?.active_resource
-                        ? [n.active_resource]
-                        : [];
-                      const resTxt = resList.length > 0
-                        ? resList.slice(0, 2).map((r) => `#${r.showtime_id}:${r.seat_id}`).join(",") + (resList.length > 2 ? `+${resList.length - 2}` : "")
-                        : "—";
-                      const tsTxt = n?.request_ts != null ? `ts=${n.request_ts}` : "—";
-                      const gotPeers = n?.received_peers ?? [];
-                      const pendPeers = n?.pending_peers ?? [];
-                      const repTxt =
-                        !registered || raSt === "RELEASED"
-                          ? "—"
-                          : `${n?.replies_received ?? gotPeers.length}/${n?.replies_expected ?? 3} [${gotPeers.map((p) => `N${p}`).join(",") || "—"}${pendPeers.length ? ` | -${pendPeers.map((p) => `N${p}`).join(",")}` : ""}]`;
+                      const resTxt = n?.active_resource ? `#${n.active_resource.showtime_id}:${n.active_resource.seat_id}` : "—";
                       const hbTxt =
                         c?.last_heartbeat_ms_ago != null ? ` · ${(c.last_heartbeat_ms_ago / 1000).toFixed(1)}s` : "";
                       return (
@@ -1280,16 +1219,15 @@ export default function App() {
                           style={{ cursor: registered ? "pointer" : "default" }}
                           onClick={() => openNodeTab(c?.url)}
                         >
-                          <td style={{ maxWidth: 120, overflow: "hidden", textOverflow: "ellipsis" }}>
+                          <td style={{ maxWidth: 145, overflow: "hidden", textOverflow: "ellipsis" }}>
                             <b>N{i}</b>{" "}
-                            <span style={{ fontSize: 9, color: "var(--muted)" }}>
+                            <span style={{ fontSize: 9.2, color: "var(--muted)" }}>
                               {registered ? `${lbl ? `${lbl} · ` : ""}${ipText}` : "chưa kết nối"}
                             </span>
                           </td>
-                          <td>{registered ? `E${c?.epoch ?? n?.epoch ?? 1}·C${n?.clock ?? 0}` : "—"}</td>
-                          <td style={{ fontSize: 9.2, color: n?.request_ts != null ? "var(--accent)" : "var(--muted)", fontWeight: 700 }}>{tsTxt}</td>
-                          <td style={{ fontSize: 9.2 }}>{resTxt}</td>
-                          <td style={{ fontSize: 9, color: raSt === "HELD" ? "var(--held)" : raSt === "WANTED" ? "var(--wanted)" : "var(--muted)" }} title={repTxt}>{repTxt}</td>
+                          <td>{registered ? (c?.epoch ?? n?.epoch ?? 1) : "—"}</td>
+                          <td><b>{registered ? (n?.clock ?? 0) : "—"}</b></td>
+                          <td style={{ fontSize: 9.5 }}>{resTxt}</td>
                           <td>
                             <span
                               className={`pill ${
@@ -1305,7 +1243,7 @@ export default function App() {
                               {stateBadge}
                             </span>
                           </td>
-                          <td style={{ color: fault === "NONE" ? "var(--muted)" : "var(--sold)", fontWeight: fault === "NONE" ? 400 : 700, fontSize: 9.2 }}>
+                          <td style={{ color: fault === "NONE" ? "var(--muted)" : "var(--sold)", fontWeight: fault === "NONE" ? 400 : 700, fontSize: 9.5 }}>
                             {registered ? `${fault}${hbTxt}` : "—"}
                           </td>
                         </tr>

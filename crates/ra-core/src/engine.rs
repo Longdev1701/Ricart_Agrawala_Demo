@@ -242,7 +242,6 @@ impl RaEngine {
                 message_ids,
                 pending,
                 received: HashSet::new(),
-                contention_detected: false,
             });
         }
 
@@ -386,22 +385,6 @@ impl RaEngine {
             data: json!({ "request_ts": req.request_ts, "sender_epoch": req.epoch }),
         }];
 
-        let (local_state_before, own_ts_before) = self
-            .resources
-            .get(&req.resource)
-            .map(|r| (r.current_state(), r.active.as_ref().map(|a| a.ts)))
-            .unwrap_or((State::Released, None));
-
-        if local_state_before != State::Released {
-            if let Some(active) = self
-                .resources
-                .get_mut(&req.resource)
-                .and_then(|r| r.active.as_mut())
-            {
-                active.contention_detected = true;
-            }
-        }
-
         if self.should_defer(req.resource, req.request_ts, req.sender_id) {
             let def = DeferredRequest {
                 sender: req.sender_id,
@@ -410,18 +393,13 @@ impl RaEngine {
                 message_id: req.message_id,
                 epoch: self.membership.epoch,
             };
-            let deferred_count = {
-                let rs = self.resources.entry(req.resource).or_default();
-                rs.deferred.insert(req.request_id, def.clone());
-                rs.deferred.len()
-            };
+            self.resources
+                .entry(req.resource)
+                .or_default()
+                .deferred
+                .insert(req.request_id, def.clone());
             self.decision_cache
                 .insert(key, DecisionEntry::Deferred(def));
-            let own_state_str = match local_state_before {
-                State::Held => "HELD",
-                State::Wanted => "WANTED",
-                State::Released => "RELEASED",
-            };
             actions.push(Action::EmitEvent {
                 kind: EventKind::ReplyDeferred,
                 resource: Some(req.resource),
@@ -430,12 +408,7 @@ impl RaEngine {
                 message_id: Some(req.message_id),
                 clock: clk_after_recv,
                 epoch: self.membership.epoch,
-                data: json!({
-                    "request_ts": req.request_ts,
-                    "own_state": own_state_str,
-                    "own_ts": own_ts_before,
-                    "deferred_count": deferred_count,
-                }),
+                data: json!({ "request_ts": req.request_ts }),
             });
         } else {
             let reply_clock = self.clock.try_tick().map_err(|_| RaError::ClockOverflow)?;
@@ -536,25 +509,13 @@ impl RaEngine {
             .try_on_receive(reply.clock)
             .map_err(|_| RaError::ClockOverflow)?;
 
-        let (ready, req_ts, received_peers, pending_peers, replies_expected) = {
-            let expected_cnt = self.membership.expected_replies(self.self_id);
+        let ready = {
             let res = self.resources.get_mut(&reply.resource).expect("checked");
             let active = res.active.as_mut().expect("checked");
             active.pending.remove(&reply.sender_id);
             active.received.insert(reply.sender_id);
-            let mut rec: Vec<NodeId> = active.received.iter().copied().collect();
-            rec.sort_unstable();
-            let mut pend: Vec<NodeId> = active.pending.iter().copied().collect();
-            pend.sort_unstable();
-            let ts = active.ts;
             let active_clone = active.clone();
-            (
-                self.can_enter_cs_active(&active_clone),
-                ts,
-                rec,
-                pend,
-                expected_cnt,
-            )
+            self.can_enter_cs_active(&active_clone)
         };
 
         let mut actions = vec![Action::EmitEvent {
@@ -565,17 +526,7 @@ impl RaEngine {
             message_id: Some(reply.message_id),
             clock: clk,
             epoch: self.membership.epoch,
-            data: json!({
-                "in_reply_to": reply.in_reply_to,
-                "reply_epoch": reply.epoch,
-                "request_ts": req_ts,
-                "reply_clock": reply.clock,
-                "replies_received": received_peers.len(),
-                "replies_expected": replies_expected,
-                "received_peers": received_peers,
-                "pending_peers": pending_peers,
-                "ready_for_cs": ready,
-            }),
+            data: json!({ "in_reply_to": reply.in_reply_to, "reply_epoch": reply.epoch }),
         }];
 
         if ready {
@@ -635,21 +586,10 @@ impl RaEngine {
             .map_err(|_| RaError::ClockOverflow)?;
         let clk = self.clock.try_tick().map_err(|_| RaError::ClockOverflow)?;
 
-        let expected_cnt = self.membership.expected_replies(self.self_id);
         let mut actions = Vec::with_capacity(sorted_res.len());
         for resource in sorted_res {
             let res = self.resources.get_mut(&resource).expect("checked");
             res.state = Some(State::Held);
-            let (mut rec, contention) = res
-                .active
-                .as_ref()
-                .map(|a| {
-                    let mut v: Vec<NodeId> = a.received.iter().copied().collect();
-                    v.sort_unstable();
-                    (v, a.contention_detected)
-                })
-                .unwrap_or_else(|| (Vec::new(), false));
-            rec.sort_unstable();
             actions.push(Action::EmitEvent {
                 kind: EventKind::EnterCs,
                 resource: Some(resource),
@@ -658,14 +598,7 @@ impl RaEngine {
                 message_id: None,
                 clock: clk,
                 epoch,
-                data: json!({
-                    "fencing_token": fencing_token,
-                    "request_ts": ts,
-                    "replies_received": rec.len(),
-                    "replies_expected": expected_cnt,
-                    "received_peers": rec,
-                    "contention_detected": contention,
-                }),
+                data: json!({ "fencing_token": fencing_token, "request_ts": ts }),
             });
         }
 

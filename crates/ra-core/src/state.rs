@@ -33,8 +33,6 @@ pub struct ActiveRequest {
     /// Distinct peers that still owe us a REPLY (never a raw integer counter).
     pub pending: HashSet<NodeId>,
     pub received: HashSet<NodeId>,
-    /// True if this seat encountered competing peer REQUESTs (trùng ghế) vs clean Fast-Path.
-    pub contention_detected: bool,
 }
 
 #[derive(Debug, Clone)]

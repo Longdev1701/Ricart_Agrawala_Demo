@@ -740,12 +740,12 @@ export default function App() {
     if (logFilter === "ALL") return all;
     if (logFilter === "RA") {
       return all.filter((l) =>
-        ["SEND_REQ", "RECV_REPLY", "SEND_REPLY", "FAST_REPLY", "DEFER", "RETRY_REQ", "RETRY_REP"].includes(l.kind)
+        ["SEND_REQ", "RECV_REPLY", "SEND_REPLY", "DEFER", "RETRY_REQ", "RETRY_REP"].includes(l.kind)
       );
     }
     if (logFilter === "CS") {
       return all.filter((l) =>
-        ["ENTER_CS", "EXIT_CS", "MANUAL_CS", "SUCCESS", "SEAT_TAKEN", "DOUBLE_BOOKED", "RA_OFF", "RA_OFF_OK", "RA_ON_OK", "CS_CONFIG"].includes(l.kind)
+        ["ENTER_CS", "EXIT_CS", "MANUAL_CS", "SUCCESS", "SEAT_TAKEN", "RA_OFF", "RA_OFF_OK", "RA_ON_OK", "CS_CONFIG"].includes(l.kind)
       );
     }
     return all.filter((l) =>
@@ -807,35 +807,21 @@ export default function App() {
     switch (j.status) {
       case "QUEUED":
         return `${prefix}[QUEUE] Đã vào hàng đợi cục bộ (QUEUED)...`;
-      case "WAITING": {
-        const tsPart = j.request_ts != null ? `ts=${j.request_ts} • ` : "";
-        const okPart = j.received_peers.length ? `OK:[${j.received_peers.map((p) => `N${p}`).join(",")}]` : "OK:[]";
-        const waitPart = j.pending_peers.length ? ` | Chờ:[${j.pending_peers.map((p) => `N${p}`).join(",")}]` : "";
-        return `${prefix}[WAIT] ${tsPart}REPLY ${j.replies_received}/${j.replies_expected} (${okPart}${waitPart})`;
-      }
+      case "WAITING":
+        return `${prefix}[WAIT] Đang xin quyền CS (${j.replies_received}/${j.replies_expected} REPLY)...`;
       case "BLOCKED":
         if (status?.fault_mode === "STRICT_RA") {
           return offlinePending.length > 0
-            ? `${prefix}[TREO] TREO VĨNH VIỄN (RA THƯỜNG) — ts=${j.request_ts ?? "?"} • N${offlinePending.join(",N")} đã sập, thiếu REPLY!`
-            : `${prefix}[BLOCKED] (RA THƯỜNG) — ts=${j.request_ts ?? "?"} • Chờ peer thoát CS (nếu peer sập trong CS sẽ treo!)`;
+            ? `${prefix}[TREO] TREO VĨNH VIỄN (RA THƯỜNG) — N${offlinePending.join(",N")} đã sập, thiếu REPLY!`
+            : `${prefix}[BLOCKED] (RA THƯỜNG) — Chờ peer thoát CS (nếu peer sập trong CS sẽ treo!)`;
         }
-        return `${prefix}[FD_LEASE] ts=${j.request_ts ?? "?"} • đang chờ Heartbeat FD + Lease TTL → đổi Epoch ≥3/4...`;
-      case "PROCESSING": {
-        const isConflict = Boolean(footerResource?.contention_detected);
+        return `${prefix}[FD_LEASE] đang chờ Heartbeat FD + Lease TTL → đổi Epoch ≥3/4...`;
+      case "PROCESSING":
         return status?.fault_mode === "RA_OFF"
-          ? `${prefix}[RA_OFF] Đã đọc ghế TRỐNG → Đang ghi không khóa CS${j.lease_remaining_ms != null ? ` (còn ${(j.lease_remaining_ms / 1000).toFixed(1)}s)` : ""} — bấm trùng lúc này sẽ gây DOUBLE BOOKING!`
-          : `${prefix}[HELD] ts=${j.request_ts ?? "?"} • ${j.replies_received}/${j.replies_expected} REPLY • ${isConflict ? "TRÙNG GHẾ (RA)" : "KHÔNG TRÙNG (Fast-Path)"} • Fence #${j.fencing_token ?? 0}${j.lease_remaining_ms != null ? ` • Lease ${(j.lease_remaining_ms / 1000).toFixed(1)}s` : ""}`;
-      }
+          ? `${prefix}[RA_OFF] Đang ghi thẳng Storage (RA_OFF)...`
+          : `${prefix}[HELD] — Fence #${j.fencing_token ?? 0}${j.lease_remaining_ms != null ? ` • Lease ${(j.lease_remaining_ms / 1000).toFixed(1)}s` : ""}`;
       case "SUCCESS": {
         const tks = j.tickets && j.tickets.length > 0 ? j.tickets : j.ticket ? [j.ticket] : [];
-        const dbl = j.double_booked_seats ?? [];
-        const taken = j.taken_seats ?? [];
-        if (dbl.length > 0) {
-          return `${prefix}[TRÙNG VÉ!] DOUBLE BOOKING trên [${dbl.join(", ")}] (2+ máy cùng lấy đồng thời khi tắt RA!)`;
-        }
-        if (taken.length > 0) {
-          return `${prefix}[VỠ NGUYÊN TỬ / MUA LẺ] Chỉ lấy được ${tks.length} ghế; [${taken.join(", ")}] đã bị máy nhanh hơn lấy trước!`;
-        }
         return tks.length > 1
           ? `${prefix}[OK] Đã COMMIT cả cụm ${tks.length} ghế thành công!`
           : `${prefix}[OK] Vé ${j.ticket?.ticket_id.slice(0, 8) ?? ""} đã COMMIT!`;
@@ -1442,7 +1428,7 @@ export default function App() {
                         ? "rgba(192,132,252,0.18)"
                         : ["SUCCESS", "ENTER_CS", "RESET_OK", "SYNCED", "RECOVERED"].includes(l.kind)
                         ? "rgba(34,197,94,0.18)"
-                        : ["SEAT_TAKEN", "DOUBLE_BOOKED", "FAULT_DEAD", "BLOCKED", "FENCING_REJ"].includes(l.kind)
+                        : ["SEAT_TAKEN", "FAULT_DEAD", "BLOCKED", "FENCING_REJ"].includes(l.kind)
                         ? "rgba(239,68,68,0.2)"
                         : "rgba(245,158,11,0.18)"
                     }}
@@ -1505,40 +1491,19 @@ export default function App() {
               committed.length > 10
                 ? `${committed.slice(0, 8).map((t) => t.seat_label).join(", ")}... (tổng ${committed.length} ghế)`
                 : fullSeatList;
-            const dblSeats = job.double_booked_seats ?? [];
-            const takenPartial = job.taken_seats ?? [];
-            const isDbl = dblSeats.length > 0;
             return (
-              <div
-                style={{
-                  border: `1.5px dashed ${isDbl ? "#d946ef" : "var(--held)"}`,
-                  borderRadius: 8,
-                  padding: "6px 10px",
-                  background: isDbl ? "rgba(217,70,239,0.16)" : "rgba(34,197,94,0.12)",
-                  flexShrink: 0
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, color: isDbl ? "#e879f9" : "var(--held)" }}>
+              <div style={{ border: "1.5px dashed var(--held)", borderRadius: 8, padding: "6px 10px", background: "rgba(34,197,94,0.12)", flexShrink: 0 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, color: "var(--held)" }}>
                   <span>
-                    {isDbl
-                      ? `CẢNH BÁO TRÙNG VÉ (DOUBLE BOOKING): ${dblSeats.join(", ")}`
-                      : committed.length > 1
-                      ? `CỤM ${committed.length} VÉ ĐIỆN TỬ`
-                      : "VÉ ĐIỆN TỬ"}{" "}
-                    — {first.ticket_id.slice(0, 8).toUpperCase()}
+                    {committed.length > 1 ? `CỤM ${committed.length} VÉ ĐIỆN TỬ` : "VÉ ĐIỆN TỬ"} — {first.ticket_id.slice(0, 8).toUpperCase()}
                   </span>
-                  <span className="mono">{isDbl ? "RA_OFF COLLISION" : "PG COMMITTED"}</span>
+                  <span className="mono">PG COMMITTED</span>
                 </div>
                 <div style={{ fontSize: 11 }} title={fullSeatList}>
                   {ticketShowtime?.movie_title ?? `Suất #${first.showtime_id}`}
                   {ticketShowtime?.starts_at ? ` (${fmtStartTime(ticketShowtime.starts_at)})` : ""} • Ghế{" "}
                   <b>{seatSummary}</b> • {first.customer_name} •{" "}
                   <b>{fmtVnd(totalPrice)}</b>
-                  {takenPartial.length > 0 && (
-                    <span style={{ color: "var(--sold)", fontWeight: 700 }}>
-                      {" "}• Ghế bị máy nhanh hơn lấy trước: {takenPartial.join(", ")}
-                    </span>
-                  )}
                 </div>
               </div>
             );
@@ -1597,25 +1562,11 @@ export default function App() {
             Clock: <b>{status?.clock ?? 0}</b> • Active: [{(status?.active_members ?? []).join(",")}]
           </div>
           <div>
-            RA:{" "}
-            {(() => {
-              const activeRes = (status?.resources ?? []).filter((r) => r.state !== "RELEASED");
-              if (activeRes.length === 0) return <b>RELEASED</b>;
-              return activeRes.slice(0, 3).map((r, idx) => {
-                const lbl = seatLabelById.get(r.resource.seat_id) ?? `#${r.resource.seat_id}`;
-                const got = r.received_peers?.length ?? 0;
-                const exp = status?.replies_expected ?? 3;
-                return (
-                  <React.Fragment key={`${r.resource.showtime_id}:${r.resource.seat_id}`}>
-                    {idx > 0 ? " | " : ""}
-                    <b>{lbl}:{r.state}</b>
-                    {r.request_ts != null ? `(ts=${r.request_ts}, ${got}/${exp})` : ""}
-                    {r.contention_detected ? " [TRÙNG]" : ""}
-                    {r.deferred_peers.length > 0 ? ` Def:[${r.deferred_peers.map((p) => `N${p}`).join(",")}]` : ""}
-                  </React.Fragment>
-                );
-              });
-            })()}
+            RA: <b>{footerResource?.state ?? "RELEASED"}</b>
+            {footerResource?.request_ts ? ` (ts=${footerResource.request_ts})` : ""}
+            {footerResource && footerResource.deferred_peers.length > 0
+              ? ` • Def:[${footerResource.deferred_peers.join(",")}]`
+              : ""}
             {footerResource?.lease_remaining_ms != null
               ? ` • Lease:${(footerResource.lease_remaining_ms / 1000).toFixed(1)}s`
               : ""}

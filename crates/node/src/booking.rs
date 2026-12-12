@@ -93,28 +93,12 @@ pub async fn run_booking_job(
     // Unified RA_OFF (Sandbox TC17) mode: bypass Ricart–Agrawala completely (0 REQUEST / 0 REPLY)
     // and write directly to Laptop 5 `sandbox_attempts` (keeps real `bookings` UNIQUE untouched!).
     if current_mode == FaultMode::RaOff {
-        let configured_hold = state.demo_cfg.read().await.cs_hold_ms;
-        // Default 3.0s simulated payment/read-check-write window in RA_OFF so 2+ humans clicking
-        // on LAN laptops easily reproduce Double Booking (while clicks after 3s get SEAT_TAKEN).
-        let hold_ms = if configured_hold > 0 {
-            configured_hold
-        } else {
-            3000
-        };
-        let ra_off_deadline = Instant::now() + Duration::from_millis(hold_ms);
-        {
-            let mut dls = lock_or_recover(&state.cs_deadlines);
-            for &res in &resources {
-                dls.insert(res, ra_off_deadline);
-            }
-        }
         {
             let mut jobs = lock_or_recover(&state.jobs);
             if let Some(j) = jobs.get_mut(&request_id) {
                 j.status = JobStatus::Processing;
                 j.replies_received = 0;
                 j.replies_expected = 0;
-                j.lease_remaining_ms = Some(hold_ms);
                 j.updated_at = chrono::Utc::now();
             }
         }
@@ -122,10 +106,10 @@ pub async fn run_booking_job(
             current_clk,
             "RA_OFF",
             format!(
-                "[RA_OFF] Tắt RA (0 REQ / 0 REP) → đọc ghế TRỐNG & xử lý không khóa CS ({:.1}s) cho ({res_label}) — bấm trùng lúc này sẽ gây DOUBLE BOOKING!",
-                hold_ms as f64 / 1000.0
+                "[RA_OFF] Tắt RA (0 REQ / 0 REP) -> gọi thẳng Storage /internal/storage/sandbox-book ({res_label})"
             ),
         );
+        let hold_ms = state.demo_cfg.read().await.cs_hold_ms.max(250);
         let seat_labels: HashMap<i64, String> = state
             .storage
             .list_seats(primary_resource.showtime_id)
@@ -145,11 +129,10 @@ pub async fn run_booking_job(
             })
             .unwrap_or(85000);
 
-        // Dispatch ALL seats in the group IN PARALLEL (each with the same `read_delay_ms = hold_ms`)
-        // so: (a) non-overlapping seats always book in parallel cleanly,
-        //     (b) overlapping seats where 1 machine is faster -> slower gets `taken_seats` (REJECTED),
-        //     (c) overlapping seats clicked concurrently -> BOTH write & report `double_booked_seats`!
-        let mut handles = Vec::with_capacity(resources.len());
+        let mut tickets = Vec::new();
+        let mut taken_seats = Vec::new();
+        let mut first_err = None;
+
         for (idx, &res) in resources.iter().enumerate() {
             let attempt_id = derive_seat_request_id(request_id, idx, res.seat_id);
             let sreq = shared::StorageSandboxRequest {
@@ -159,7 +142,7 @@ pub async fn run_booking_job(
                 showtime_id: res.showtime_id,
                 seat_id: res.seat_id,
                 node_id: state.node_id(),
-                read_delay_ms: hold_ms,
+                read_delay_ms: if idx == 0 { hold_ms } else { 0 },
                 use_read_barrier: false,
                 expected_participants: None,
             };
@@ -167,25 +150,8 @@ pub async fn run_booking_job(
                 .get(&res.seat_id)
                 .cloned()
                 .unwrap_or_else(|| format!("Ghế #{}", res.seat_id));
-            let st_clone = Arc::clone(&state);
-            let cust_clone = customer_name.clone();
-            handles.push(tokio::spawn(async move {
-                let r = st_clone.storage.sandbox_book(&sreq).await;
-                (res, attempt_id, label, cust_clone, r)
-            }));
-        }
-
-        let mut tickets = Vec::new();
-        let mut taken_seats = Vec::new();
-        let mut double_booked_seats = Vec::new();
-        let mut first_err = None;
-
-        for h in handles {
-            match h.await {
-                Ok((res, attempt_id, label, cust_clone, Ok(resp))) if resp.outcome == "SUCCESS" => {
-                    if resp.double_booked {
-                        double_booked_seats.push(label.clone());
-                    }
+            match state.storage.sandbox_book(&sreq).await {
+                Ok(resp) if resp.outcome == "SUCCESS" => {
                     tickets.push(TicketDto {
                         ticket_id: resp.attempt_id,
                         request_id: attempt_id,
@@ -193,34 +159,20 @@ pub async fn run_booking_job(
                         seat_id: res.seat_id,
                         seat_label: label,
                         booked_by_node: state.node_id(),
-                        customer_name: if resp.double_booked {
-                            format!("{cust_clone} (TRÙNG x{})", resp.success_count.max(2))
-                        } else {
-                            format!("{cust_clone} (RA_OFF)")
-                        },
+                        customer_name: format!("{customer_name} (RA_OFF)"),
                         price_vnd,
                         created_at: chrono::Utc::now(),
                     });
                 }
-                Ok((_, _, label, _, Ok(_))) => {
+                Ok(_) => {
                     taken_seats.push(label);
                 }
-                Ok((_, _, _, _, Err(e))) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
-                    }
-                }
                 Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(format!("SANDBOX_TASK_ERR: {e}"));
-                    }
+                    first_err = Some(e);
+                    break;
                 }
             }
         }
-        tickets.sort_by(|a, b| a.seat_label.cmp(&b.seat_label));
-        taken_seats.sort();
-        double_booked_seats.sort();
-        clear_cs_deadlines(&state, &resources);
 
         if let Some(e) = first_err {
             update_job_terminal(
@@ -242,54 +194,17 @@ pub async fn run_booking_job(
                 Some(request_id),
                 None,
                 None,
-                json!({
-                    "mode": "RA_OFF",
-                    "sandbox": true,
-                    "seat_count": tickets.len(),
-                    "taken_seats": taken_seats,
-                    "double_booked_seats": double_booked_seats,
-                }),
+                json!({ "mode": "RA_OFF", "sandbox": true, "seat_count": tickets.len() }),
             );
-            if !double_booked_seats.is_empty() {
-                state.push_local_log(
-                    current_clk,
-                    "DOUBLE_BOOKED",
-                    format!(
-                        "[RA_OFF] CẢNH BÁO TRÙNG VÉ (DOUBLE BOOKING) trên ghế [{}] — 2+ máy cùng ghi đồng thời vì không có RA!{}",
-                        double_booked_seats.join(", "),
-                        if !taken_seats.is_empty() {
-                            format!(" (Ghế đã bị lấy trước: {})", taken_seats.join(", "))
-                        } else {
-                            String::new()
-                        }
-                    ),
-                );
-            } else if !taken_seats.is_empty() {
-                state.push_local_log(
-                    current_clk,
-                    "SUCCESS",
-                    format!(
-                        "[RA_OFF] Đặt song song được {} ghế; ghế [{}] đã bị máy khác nhanh hơn lấy trước!",
-                        tickets.len(),
-                        taken_seats.join(", ")
-                    ),
-                );
-            } else {
-                state.push_local_log(
-                    current_clk,
-                    "SUCCESS",
-                    format!(
-                        "[RA_OFF] Ghi song song thành công {} vé ({res_label}) — không trùng ghế!",
-                        tickets.len()
-                    ),
-                );
-            }
+            state.push_local_log(
+                current_clk,
+                "SUCCESS",
+                format!(
+                    "[RA_OFF] Ghi trực tiếp {} vé vào sandbox_attempts ({res_label}) — KHÔNG khóa CS!",
+                    tickets.len()
+                ),
+            );
             let first = tickets.first().cloned();
-            let err_tag = if !double_booked_seats.is_empty() {
-                Some("DOUBLE_BOOKED".into())
-            } else {
-                None
-            };
             update_job_terminal(
                 &state,
                 request_id,
@@ -297,13 +212,8 @@ pub async fn run_booking_job(
                 first,
                 tickets,
                 taken_seats,
-                err_tag,
+                None,
             );
-            if !double_booked_seats.is_empty() {
-                if let Some(j) = lock_or_recover(&state.jobs).get_mut(&request_id) {
-                    j.double_booked_seats = double_booked_seats;
-                }
-            }
         } else {
             state.telemetry.emit(
                 run_id,
@@ -315,14 +225,6 @@ pub async fn run_booking_job(
                 None,
                 None,
                 json!({ "mode": "RA_OFF", "reason": "SEAT_TAKEN", "taken_seats": taken_seats }),
-            );
-            state.push_local_log(
-                current_clk,
-                "SEAT_TAKEN",
-                format!(
-                    "[RA_OFF] Máy khác nhanh hơn đã lấy vé trước: [{}]",
-                    taken_seats.join(", ")
-                ),
             );
             update_job_terminal(
                 &state,
@@ -569,49 +471,23 @@ pub async fn run_booking_job(
             j.updated_at = chrono::Utc::now();
         }
     }
-    let (expected_now, ok_peers_str, had_contention) = {
+    let expected_now = {
         let jobs = lock_or_recover(&state.jobs);
-        let j_info = jobs
-            .get(&request_id)
-            .map(|j| {
-                let ok_s = j
-                    .received_peers
-                    .iter()
-                    .map(|id| format!("N{id}"))
-                    .collect::<Vec<_>>()
-                    .join(",");
-                ((j.replies_received, j.replies_expected), ok_s)
-            })
-            .unwrap_or(((0, 0), String::new()));
-        let contention = {
-            let eng = lock_or_recover(&state.engine);
-            resources.iter().any(|r| {
-                eng.resources
-                    .get(r)
-                    .and_then(|rs| rs.active.as_ref())
-                    .map(|a| a.contention_detected)
-                    .unwrap_or(false)
-            })
-        };
-        (j_info.0, j_info.1, contention)
+        jobs.get(&request_id)
+            .map(|j| (j.replies_received, j.replies_expected))
+            .unwrap_or((0, 0))
     };
     state.push_local_log(
         clk_enter,
         "ENTER_CS",
         format!(
-            "ĐỦ {}/{} REPLY [OK:{}] (ts={}) → VÀO CS (HELD) #{} ({} ghế | {} | Fence #{})",
+            "ĐỦ {}/{} REPLY → VÀO VÙNG GĂNG (HELD) #{} ({} ghế, Fence #{}, mode={:?})",
             expected_now.0,
             expected_now.1,
-            ok_peers_str,
-            request_ts,
             res_label,
             resources.len(),
-            if had_contention {
-                "TRÙNG GHẾ - RA Conflict"
-            } else {
-                "KHÔNG TRÙNG - Fast-Path"
-            },
-            fencing_token
+            fencing_token,
+            demo_cfg.cs_mode
         ),
     );
 
