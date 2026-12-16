@@ -4,10 +4,11 @@
 --   Room 1 seats A01..E08 -> IDs 1..40 (A05 = seat_id 5)
 --   Room 2 seats A01..E08 -> IDs 41..80 (A05 = seat_id 45)
 
+-- poster_url is NULL because Booking UI renders crisp inline SVG posters offline
 INSERT INTO movies (id, title, genre, duration_minutes, poster_url) VALUES
-  (1, 'Interstellar', 'Khoa học viễn tưởng', 169, '/posters/interstellar.svg'),
-  (2, 'Inception', 'Hành động / Tâm lý', 148, '/posters/inception.svg'),
-  (3, 'Dune: Part Two', 'Viễn tưởng / Sử thi', 166, '/posters/dune.svg')
+  (1, 'Interstellar', 'Khoa học viễn tưởng', 169, NULL),
+  (2, 'Inception', 'Hành động / Tâm lý', 148, NULL),
+  (3, 'Dune: Part Two', 'Viễn tưởng / Sử thi', 166, NULL)
 ON CONFLICT DO NOTHING;
 
 INSERT INTO rooms (id, name) VALUES
@@ -17,10 +18,12 @@ ON CONFLICT DO NOTHING;
 
 -- Generate deterministic seats for Room 1 (IDs 1..40) and Room 2 (IDs 41..80)
 WITH rows AS (
-  SELECT unnest(ARRAY['A','B','C','D','E']) AS r, generate_series(0, 4) AS r_idx
+  SELECT r, (ord - 1)::int AS r_idx
+  FROM unnest(ARRAY['A', 'B', 'C', 'D', 'E']) WITH ORDINALITY AS t(r, ord)
 ),
 cols AS (
-  SELECT generate_series(1, 8) AS c
+  SELECT c
+  FROM generate_series(1, 8) AS c
 ),
 grid AS (
   SELECT

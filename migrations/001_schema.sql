@@ -52,7 +52,7 @@ CREATE INDEX IF NOT EXISTS idx_showtimes_movie ON showtimes(movie_id);
 CREATE TABLE IF NOT EXISTS resource_fencing (
   showtime_id BIGINT NOT NULL REFERENCES showtimes(id),
   seat_id BIGINT NOT NULL REFERENCES seats(id),
-  last_fencing_token BIGINT NOT NULL DEFAULT 0,
+  last_fencing_token BIGINT NOT NULL CHECK (last_fencing_token > 0),
   updated_by_node INT NOT NULL CHECK (updated_by_node BETWEEN 1 AND 4),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (showtime_id, seat_id)
@@ -71,5 +71,6 @@ CREATE TABLE IF NOT EXISTS sandbox_attempts (
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
-CREATE INDEX IF NOT EXISTS idx_sandbox_run_resource
-  ON sandbox_attempts(run_id, showtime_id, seat_id);
+DROP INDEX IF EXISTS idx_sandbox_run_resource;
+CREATE INDEX IF NOT EXISTS idx_sandbox_run_mode_resource
+  ON sandbox_attempts(run_id, mode, showtime_id, seat_id);
