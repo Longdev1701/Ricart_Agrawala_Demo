@@ -1,5 +1,6 @@
-use shared::{FaultMode, NodeId, MAJORITY_QUORUM};
+use shared::{is_valid_node_id, FaultMode, NodeId, MAJORITY_QUORUM};
 use std::collections::{BTreeSet, HashSet};
+use uuid::Uuid;
 
 #[derive(Debug, Clone)]
 pub struct EpochState {
@@ -9,16 +10,16 @@ pub struct EpochState {
     /// Quorum proof (unique valid NodeIds >= MAJORITY_QUORUM) that ratified `epoch`.
     pub epoch_voters: BTreeSet<NodeId>,
     pub is_synced: bool,
-    pub suspect_timeout_ms: u64,
-    pub lease_ttl_ms: u64,
     pub join_acks: HashSet<NodeId>,
+    /// Unique nonce for the current in-progress Dynamic Re-join attempt (FD_LEASE).
+    pub rejoin_nonce: Option<Uuid>,
 }
 
 impl EpochState {
     pub fn new(mode: FaultMode, members: impl IntoIterator<Item = NodeId>) -> Self {
         let active_members: BTreeSet<NodeId> = members
             .into_iter()
-            .filter(|id| (1..=4).contains(id))
+            .filter(|&id| is_valid_node_id(id))
             .collect();
         let epoch_voters = active_members.clone();
         Self {
@@ -27,20 +28,15 @@ impl EpochState {
             active_members,
             epoch_voters,
             is_synced: true,
-            suspect_timeout_ms: 3000,
-            lease_ttl_ms: 5000,
             join_acks: HashSet::new(),
+            rejoin_nonce: None,
         }
-    }
-
-    pub fn quorum_size(&self) -> usize {
-        MAJORITY_QUORUM
     }
 
     /// Node has majority ONLY when it is itself a member of `active_members`
     /// AND `active_members.len() >= MAJORITY_QUORUM` (3/4).
     pub fn has_majority(&self, self_id: NodeId) -> bool {
-        self.active_members.contains(&self_id) && self.active_members.len() >= self.quorum_size()
+        self.active_members.contains(&self_id) && self.active_members.len() >= MAJORITY_QUORUM
     }
 
     pub fn other_active_peers(&self, self_id: NodeId) -> Vec<NodeId> {
