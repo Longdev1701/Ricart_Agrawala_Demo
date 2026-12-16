@@ -26,6 +26,16 @@
     "request_ts": 4,
     "clock": 6
   },
+  "epoch_propose": {
+    "run_id": "demo-001",
+    "proposer_id": 1,
+    "receiver_id": 2,
+    "proposed_epoch": 3,
+    "proposed_members": [1, 2, 3, 4],
+    "suspected_peer": 4,
+    "proposal_kind": "JOIN",
+    "reason": "Dynamic Re-join N4"
+  },
   "epoch_commit": {
     "run_id": "demo-001",
     "proposer_id": 1,
@@ -33,7 +43,22 @@
     "committed_epoch": 2,
     "committed_members": [1, 2, 3],
     "voters": [1, 2, 3],
-    "reason": "Heartbeat FD loại N4"
+    "reason": "Heartbeat FD evicts N4"
+  },
+  "fd_join": {
+    "run_id": "demo-001",
+    "joining_node": 4,
+    "receiver_id": 1,
+    "rejoin_nonce": "44444444-4444-4444-8444-444444444444"
+  },
+  "fd_join_ack": {
+    "run_id": "demo-001",
+    "sender_id": 1,
+    "receiver_id": 4,
+    "epoch": 3,
+    "clock": 16,
+    "active_members": [1, 2, 3, 4],
+    "epoch_voters": [1, 2, 3]
   },
   "rejoin_required": {
     "run_id": "demo-001",
@@ -57,6 +82,65 @@
     "target_node_id": null,
     "cs_mode": "MANUAL_HOLD",
     "cs_hold_ms": 0,
-    "lease_ttl_ms": 5000
+    "lease_ttl_ms": 5000,
+    "release_held": false
+  },
+  "telemetry_event": {
+    "event_id": "55555555-5555-4555-8555-555555555555",
+    "run_id": "demo-001",
+    "node_id": 1,
+    "node_seq": 7,
+    "epoch": 1,
+    "clock": 4,
+    "mono_ms": 12450,
+    "kind": "TRANSPORT_RETRY",
+    "peer_id": 2,
+    "request_id": "22222222-2222-4222-8222-222222222222",
+    "message_id": "11111111-1111-4111-8111-111111111111",
+    "resource": { "showtime_id": 101, "seat_id": 5 },
+    "local_time": "2026-01-01T00:00:00Z",
+    "data": { "direction": "REQUEST", "attempt": 1 }
+  },
+  "storage_book_request": {
+    "run_id": "demo-001",
+    "node_id": 1,
+    "request_id": "22222222-2222-4222-8222-222222222222",
+    "showtime_id": 101,
+    "seat_id": 5,
+    "seat_ids": [5, 6],
+    "customer_name": "Guest N1",
+    "fault_mode": "FD_LEASE",
+    "epoch": 1,
+    "request_ts": 4,
+    "fencing_token": 68719476801
+  },
+  "storage_book_response": {
+    "outcome": "SUCCESS",
+    "ticket": {
+      "ticket_id": "66666666-6666-4666-8666-666666666666",
+      "request_id": "22222222-2222-4222-8222-222222222222",
+      "showtime_id": 101,
+      "seat_id": 5,
+      "seat_label": "A05",
+      "booked_by_node": 1,
+      "customer_name": "Guest N1",
+      "price_vnd": 85000,
+      "created_at": "2026-01-01T00:00:01Z"
+    },
+    "tickets": [
+      {
+        "ticket_id": "66666666-6666-4666-8666-666666666666",
+        "request_id": "22222222-2222-4222-8222-222222222222",
+        "showtime_id": 101,
+        "seat_id": 5,
+        "seat_label": "A05",
+        "booked_by_node": 1,
+        "customer_name": "Guest N1",
+        "price_vnd": 85000,
+        "created_at": "2026-01-01T00:00:01Z"
+      }
+    ],
+    "taken_seats": [],
+    "error_code": null
   }
 }

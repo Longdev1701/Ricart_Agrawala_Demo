@@ -1,4 +1,6 @@
-use crate::models::{CsMode, FaultKind, FaultMode, NodeId, ResourceId, TicketDto};
+use crate::models::{
+    is_valid_node_id, resolve_seat_ids, CsMode, FaultKind, FaultMode, NodeId, ResourceId, TicketDto,
+};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -38,7 +40,7 @@ pub fn validate_internal_envelope(
             got: msg_run_id.to_string(),
         });
     }
-    if !(1..=4).contains(&sender_id) || sender_id == self_id {
+    if !is_valid_node_id(sender_id) || sender_id == self_id {
         return Err(ProtocolError::InvalidSender(sender_id));
     }
     if receiver_id != self_id {
@@ -98,6 +100,14 @@ pub struct FdHeartbeat {
     pub epoch_voters: Vec<NodeId>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum EpochProposalKind {
+    #[default]
+    Evict,
+    Join,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EpochPropose {
     pub run_id: String,
@@ -106,6 +116,8 @@ pub struct EpochPropose {
     pub proposed_epoch: u64,
     pub proposed_members: Vec<NodeId>,
     pub suspected_peer: NodeId,
+    #[serde(default)]
+    pub proposal_kind: EpochProposalKind,
     pub reason: String,
 }
 
@@ -133,6 +145,9 @@ pub struct FdJoin {
     pub run_id: String,
     pub joining_node: NodeId,
     pub receiver_id: NodeId,
+    /// Per-rejoin nonce distinguishing a genuinely new crash-restart from a retried JOIN.
+    #[serde(default)]
+    pub rejoin_nonce: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +158,9 @@ pub struct FdJoinAck {
     pub epoch: u64,
     pub clock: u64,
     pub active_members: Vec<NodeId>,
+    /// Legitimate quorum proof (unique voters >= MAJORITY_QUORUM) that ratified `epoch`.
+    #[serde(default)]
+    pub epoch_voters: Vec<NodeId>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,6 +201,7 @@ pub enum EventKind {
     RejoinRequired,
     FaultInjected,
     DemoSessionReset,
+    TransportRetry,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -233,20 +252,10 @@ pub struct StorageBookRequest {
 }
 
 impl StorageBookRequest {
+    /// Delegates to [`resolve_seat_ids`], returning sorted deduplicated positive seat IDs
+    /// (or empty if invalid/negative/contradictory).
     pub fn resolved_seat_ids(&self) -> Vec<i64> {
-        let mut ids: Vec<i64> = if !self.seat_ids.is_empty() {
-            self.seat_ids.clone()
-        } else if self.seat_id > 0 {
-            vec![self.seat_id]
-        } else {
-            Vec::new()
-        };
-        if ids.iter().any(|&s| s <= 0) {
-            return Vec::new();
-        }
-        ids.sort_unstable();
-        ids.dedup();
-        ids
+        resolve_seat_ids(self.seat_id, &self.seat_ids)
     }
 }
 
@@ -469,33 +478,180 @@ pub struct MonitorInfoDto {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::{try_compute_fencing_token, MAX_NODE_ID};
 
     #[test]
     fn parses_shared_contract_fixtures() {
         let raw = include_str!("../../../tests/fixtures/ra_contract_fixtures.json");
         let v: Value = serde_json::from_str(raw).expect("valid fixture json");
+        let obj = v.as_object().expect("fixture root must be JSON object");
+
         let req: RaRequest =
             serde_json::from_value(v["ra_request"].clone()).expect("valid RaRequest");
         let rep: RaReply = serde_json::from_value(v["ra_reply"].clone()).expect("valid RaReply");
+        let propose: EpochPropose =
+            serde_json::from_value(v["epoch_propose"].clone()).expect("valid EpochPropose");
+        let commit: EpochCommit =
+            serde_json::from_value(v["epoch_commit"].clone()).expect("valid EpochCommit");
+        let join: FdJoin = serde_json::from_value(v["fd_join"].clone()).expect("valid FdJoin");
+        let join_ack: FdJoinAck =
+            serde_json::from_value(v["fd_join_ack"].clone()).expect("valid FdJoinAck");
+        let rejoin_req: RejoinRequired =
+            serde_json::from_value(v["rejoin_required"].clone()).expect("valid RejoinRequired");
         let reset: DemoResetRequest =
             serde_json::from_value(v["demo_reset"].clone()).expect("valid DemoResetRequest");
         let cs_cfg: CsConfigRequest =
             serde_json::from_value(v["cs_config"].clone()).expect("valid CsConfigRequest");
+        let ev: TelemetryEvent =
+            serde_json::from_value(v["telemetry_event"].clone()).expect("valid TelemetryEvent");
+        let book_req: StorageBookRequest =
+            serde_json::from_value(v["storage_book_request"].clone())
+                .expect("valid StorageBookRequest");
+        let book_resp: StorageBookResponse =
+            serde_json::from_value(v["storage_book_response"].clone())
+                .expect("valid StorageBookResponse");
+
+        // Enforce 100% fixture coverage: every top-level object must be parsed above.
+        assert_eq!(obj.len(), 12, "all top-level fixtures must be parsed");
 
         assert_eq!(req.clock, req.request_ts);
+        assert_eq!(req.msg_type, "REQUEST");
         assert_eq!(rep.in_reply_to, req.message_id);
+        assert_eq!(rep.msg_type, "REPLY");
+        assert_eq!(propose.proposal_kind, EpochProposalKind::Join);
+        assert_eq!(propose.proposed_epoch, 3);
+        assert_eq!(commit.committed_epoch, 2);
+        assert_eq!(commit.voters, vec![1, 2, 3]);
+        assert_eq!(join.joining_node, 4);
+        assert!(join.rejoin_nonce.is_some());
+        assert_eq!(join_ack.epoch, 3);
+        assert_eq!(join_ack.epoch_voters, vec![1, 2, 3]);
+        assert_eq!(rejoin_req.current_epoch, 2);
+        assert_eq!(rejoin_req.active_members, vec![1, 2, 3]);
         assert_eq!(reset.fault_mode, FaultMode::FdLease);
         assert_eq!(cs_cfg.cs_mode, CsMode::ManualHold);
+        assert!(!cs_cfg.release_held);
+        assert_eq!(ev.kind, EventKind::TransportRetry);
+        assert_eq!(ev.mono_ms, 12450);
+        assert_eq!(book_req.resolved_seat_ids(), vec![5, 6]);
+        assert_eq!(
+            try_compute_fencing_token(book_req.epoch, book_req.request_ts, book_req.node_id),
+            Some(book_req.fencing_token)
+        );
+        assert_eq!(book_resp.outcome, "SUCCESS");
+        assert_eq!(book_resp.tickets.len(), 1);
+        assert!(book_resp.ticket.is_some());
     }
 
     #[test]
-    fn fencing_token_is_strictly_ordered_even_on_ts_tie() {
-        let t1 = crate::models::compute_fencing_token(1, 5, 1);
-        let t2 = crate::models::compute_fencing_token(1, 5, 2);
-        let t3 = crate::models::compute_fencing_token(1, 6, 1);
-        let t4 = crate::models::compute_fencing_token(2, 1, 1);
-        assert!(t1 < t2);
-        assert!(t2 < t3);
-        assert!(t3 < t4);
+    fn backwards_compatible_defaults_and_transport_retry_serde() {
+        let legacy_propose = serde_json::json!({
+            "run_id": "demo-001",
+            "proposer_id": 1,
+            "receiver_id": 2,
+            "proposed_epoch": 2,
+            "proposed_members": [1, 2, 3],
+            "suspected_peer": 4,
+            "reason": "legacy evict"
+        });
+        let p: EpochPropose = serde_json::from_value(legacy_propose).expect("legacy EpochPropose");
+        assert_eq!(p.proposal_kind, EpochProposalKind::Evict);
+
+        let legacy_join = serde_json::json!({
+            "run_id": "demo-001",
+            "joining_node": 4,
+            "receiver_id": 1
+        });
+        let j: FdJoin = serde_json::from_value(legacy_join).expect("legacy FdJoin");
+        assert_eq!(j.rejoin_nonce, None);
+
+        let serialized_kind = serde_json::to_string(&EventKind::TransportRetry).unwrap();
+        assert_eq!(serialized_kind, "\"TRANSPORT_RETRY\"");
+        let parsed_kind: EventKind = serde_json::from_str(&serialized_kind).unwrap();
+        assert_eq!(parsed_kind, EventKind::TransportRetry);
+    }
+
+    #[test]
+    fn validate_internal_envelope_enforces_all_security_and_routing_checks() {
+        assert!(
+            validate_internal_envelope(Some("secret"), "secret", "run-1", "run-1", 2, 1, 1).is_ok()
+        );
+
+        // Missing, wrong, or empty expected token -> Unauthorized
+        assert!(matches!(
+            validate_internal_envelope(None, "secret", "run-1", "run-1", 2, 1, 1),
+            Err(ProtocolError::Unauthorized)
+        ));
+        assert!(matches!(
+            validate_internal_envelope(Some("wrong"), "secret", "run-1", "run-1", 2, 1, 1),
+            Err(ProtocolError::Unauthorized)
+        ));
+        assert!(matches!(
+            validate_internal_envelope(Some(""), "   ", "run-1", "run-1", 2, 1, 1),
+            Err(ProtocolError::Unauthorized)
+        ));
+
+        // Run ID mismatch or empty
+        assert!(matches!(
+            validate_internal_envelope(Some("secret"), "secret", "run-2", "run-1", 2, 1, 1),
+            Err(ProtocolError::RunIdMismatch { .. })
+        ));
+        assert!(matches!(
+            validate_internal_envelope(Some("secret"), "secret", "   ", "run-1", 2, 1, 1),
+            Err(ProtocolError::RunIdMismatch { .. })
+        ));
+
+        // Invalid sender (0, > CLUSTER_SIZE, or self)
+        assert!(matches!(
+            validate_internal_envelope(Some("secret"), "secret", "run-1", "run-1", 0, 1, 1),
+            Err(ProtocolError::InvalidSender(0))
+        ));
+        assert!(matches!(
+            validate_internal_envelope(
+                Some("secret"),
+                "secret",
+                "run-1",
+                "run-1",
+                MAX_NODE_ID + 1,
+                1,
+                1
+            ),
+            Err(ProtocolError::InvalidSender(_))
+        ));
+        assert!(matches!(
+            validate_internal_envelope(Some("secret"), "secret", "run-1", "run-1", 1, 1, 1),
+            Err(ProtocolError::InvalidSender(1))
+        ));
+
+        // Receiver mismatch
+        assert!(matches!(
+            validate_internal_envelope(Some("secret"), "secret", "run-1", "run-1", 2, 3, 1),
+            Err(ProtocolError::ReceiverMismatch {
+                expected: 1,
+                got: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn storage_book_request_resolved_seat_ids_rejects_invalid_and_sorts() {
+        let mut req = StorageBookRequest {
+            run_id: "demo-001".into(),
+            node_id: 1,
+            request_id: Uuid::new_v4(),
+            showtime_id: 101,
+            seat_id: -1,
+            seat_ids: vec![5, 6],
+            customer_name: "Guest N1".into(),
+            fault_mode: FaultMode::FdLease,
+            epoch: 1,
+            request_ts: 4,
+            fencing_token: 68719476801,
+        };
+        assert!(req.resolved_seat_ids().is_empty());
+
+        req.seat_id = 0;
+        req.seat_ids = vec![8, 3, 8, 5];
+        assert_eq!(req.resolved_seat_ids(), vec![3, 5, 8]);
     }
 }
