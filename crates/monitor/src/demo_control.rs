@@ -1,22 +1,30 @@
-use crate::state::{lock_or_recover, MonitorState};
+use crate::state::{lock_or_recover, MonitorState, ResetInProgressGuard};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
 use serde::Deserialize;
 use serde_json::json;
-use shared::{CsConfigRequest, DemoResetRequest, TestSandboxRequest, INTERNAL_TOKEN_HEADER};
+use shared::{
+    is_valid_node_id, CsConfigRequest, DemoResetRequest, FaultKind, NodeHealthDto,
+    TestSandboxRequest, INTERNAL_TOKEN_HEADER,
+};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::error;
 
-/// Serialized, safe Demo Reset (#29, #39):
-/// 1. Locks `demo_reset_lock` so two resets never overlap.
-/// 2. Switches `expected_run_id` FIRST so `/internal/storage/bookings` rejects late old-run writes (409).
-/// 3. Fan-outs `/internal/demo/reset` to all 4 Nodes BEFORE truncating DB (drains active transactions!).
-/// 4. Runs DB TRUNCATE (or showtime-scoped DELETE if `clear_showtime_id` is set) with `SET LOCAL lock_timeout = '3s'`.
-/// 5. Broadcasts WS `demo_reset` and returns accurate `ok = db_ok && all_nodes_ok`.
+/// Serialized, safe Demo Reset (#29, #39, #C7):
+/// 1. Locks `demo_reset_lock` & acquires RAII `reset_in_progress` guard so in-flight
+///    `internal_book` / `internal_sandbox_book` reject cleanly with 503.
+/// 2. Brief 150ms drain lets already-running queries finish before DB cleanup.
+/// 3. Runs DB TRUNCATE (or showtime-scoped DELETE) FIRST with `SET LOCAL lock_timeout = '3s'`;
+///    does NOT overwrite `expected_run_id` / `current_fault_mode` if DB cleanup fails!
+/// 4. Commits new Monitor state, resets `ingest_enabled = true`, truncates same-run_id JSONL,
+///    and broadcasts WS `demo_reset` BEFORE fan-out to Nodes so `ws.rs` transitions before
+///    new-run `DemoSessionReset` events arrive.
+/// 5. Fan-outs `/internal/demo/reset` to all registered Nodes in parallel and returns accurate
+///    `db_truncated = req.clear_showtime_id.is_none()`.
 pub async fn demo_reset(
     State(state): State<Arc<MonitorState>>,
     Json(req): Json<DemoResetRequest>,
@@ -37,68 +45,22 @@ pub async fn demo_reset(
     }
 
     let _reset_guard = state.demo_reset_lock.lock().await;
+    let _in_progress = ResetInProgressGuard::acquire(&state.reset_in_progress);
 
     let safe_lease = req.lease_ttl_ms.clamp(500, 120_000);
     let safe_hold = req.cs_hold_ms.min(60_000);
     let safe_suspect = req.suspect_timeout_ms.clamp(500, 60_000);
     let mut sanitized_req = req.clone();
+    sanitized_req.new_run_id = req.new_run_id.trim().to_string();
     sanitized_req.lease_ttl_ms = safe_lease;
     sanitized_req.cs_hold_ms = safe_hold;
     sanitized_req.suspect_timeout_ms = safe_suspect;
 
-    // 1. Switch expected_run_id & initialize clean projection FIRST so old-run writes are blocked (409)
-    //    and fresh DEMO_SESSION_RESET telemetry events from the 4 Nodes land in the new run!
-    *state.expected_run_id.write().await = sanitized_req.new_run_id.clone();
-    *state.current_fault_mode.write().await = sanitized_req.fault_mode;
-    *state.current_cs_mode.write().await = sanitized_req.cs_mode;
-    state.current_cs_hold_ms.store(safe_hold, Ordering::Relaxed);
-    state
-        .current_lease_ttl_ms
-        .store(safe_lease, Ordering::Relaxed);
-    {
-        let mut runs = lock_or_recover(&state.runs);
-        runs.insert_fresh(sanitized_req.new_run_id.clone());
-    }
+    // Clear sandbox barriers and briefly drain active DB queries before TRUNCATE (#C7).
     state.sandbox_barriers.lock().await.clear();
-    state.peer_last_hb.write().await.clear();
-    *state.connectivity_cache.write().await = None;
+    tokio::time::sleep(Duration::from_millis(150)).await;
 
-    // 2. Fan-out reset to all registered Nodes FIRST in parallel (#29)
-    let peers_snapshot = state.peers.read().await.clone();
-    let mut handles = Vec::new();
-    for (&nid, url) in &peers_snapshot {
-        let http = state.http.clone();
-        let token = state.config.internal_token.clone();
-        let endpoint = format!("{url}/internal/demo/reset");
-        let payload = sanitized_req.clone();
-        handles.push(tokio::spawn(async move {
-            let ok = http
-                .post(&endpoint)
-                .header(INTERNAL_TOKEN_HEADER, &token)
-                .json(&payload)
-                .timeout(Duration::from_secs(3))
-                .send()
-                .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
-            (nid, ok)
-        }));
-    }
-
-    let mut node_results = serde_json::Map::new();
-    let mut all_nodes_ok = true;
-    for h in handles {
-        if let Ok((nid, ok)) = h.await {
-            if !ok {
-                all_nodes_ok = false;
-            }
-            node_results.insert(format!("N{nid}"), json!(ok));
-        } else {
-            all_nodes_ok = false;
-        }
-    }
-
-    // 3. Clean PostgreSQL transactional tables with `SET LOCAL lock_timeout = '3s'` (#29, #39)
+    // 1. Clean PostgreSQL transactional tables FIRST before mutating expected_run_id / fault_mode (#C7).
     let db_ok = match state.pool.begin().await {
         Ok(mut tx) => {
             let res: Result<(), sqlx::Error> = async {
@@ -140,7 +102,47 @@ pub async fn demo_reset(
         }
     };
 
-    // 4. Broadcast WS demo_reset AFTER DB & Nodes have reset!
+    if !db_ok {
+        let current_run_id = state.expected_run_id.read().await.clone();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "ok": false,
+                "error": "DB_RESET_FAILED",
+                "run_id": current_run_id,
+                "db_truncated": false,
+                "all_nodes_ok": false,
+                "nodes": {},
+            })),
+        )
+            .into_response();
+    }
+
+    // 2. DB cleanup succeeded -> atomically commit new Monitor session state & reset ingest_enabled = true (#C7).
+    let prev_ingest = state.ingest_enabled.swap(true, Ordering::SeqCst);
+    *state.expected_run_id.write().await = sanitized_req.new_run_id.clone();
+    *state.current_fault_mode.write().await = sanitized_req.fault_mode;
+    *state.current_cs_mode.write().await = sanitized_req.cs_mode;
+    state.current_cs_hold_ms.store(safe_hold, Ordering::Relaxed);
+    state
+        .current_lease_ttl_ms
+        .store(safe_lease, Ordering::Relaxed);
+    {
+        let mut runs = lock_or_recover(&state.runs);
+        runs.insert_fresh(sanitized_req.new_run_id.clone(), &sanitized_req.new_run_id);
+    }
+    state.truncate_jsonl(&sanitized_req.new_run_id).await;
+    state.peer_last_hb.write().await.clear();
+    *state.connectivity_cache.write().await = None;
+
+    // 3. Broadcast WS demo_reset AFTER DB cleanup & BEFORE releasing nodes so ws.rs transitions
+    //    `current_run_id` prior to new-run DemoSessionReset events arriving!
+    if !prev_ingest {
+        state.broadcast_ws(&json!({
+            "type": "ingest_toggled",
+            "enabled": true,
+        }));
+    }
     state.broadcast_ws(&json!({
         "type": "demo_reset",
         "run_id": sanitized_req.new_run_id,
@@ -150,11 +152,43 @@ pub async fn demo_reset(
         "lease_ttl_ms": safe_lease,
     }));
 
-    let overall_ok = db_ok && all_nodes_ok;
-    let status = if overall_ok {
+    // 4. Fan-out reset to all registered Nodes in parallel
+    let peers_snapshot = state.peers.read().await.clone();
+    let mut handles = Vec::new();
+    for (&nid, url) in &peers_snapshot {
+        let http = state.http.clone();
+        let token = state.config.internal_token.clone();
+        let endpoint = format!("{url}/internal/demo/reset");
+        let payload = sanitized_req.clone();
+        handles.push(tokio::spawn(async move {
+            let ok = http
+                .post(&endpoint)
+                .header(INTERNAL_TOKEN_HEADER, &token)
+                .json(&payload)
+                .timeout(Duration::from_secs(3))
+                .send()
+                .await
+                .map(|r| r.status().is_success())
+                .unwrap_or(false);
+            (nid, ok)
+        }));
+    }
+
+    let mut node_results = serde_json::Map::new();
+    let mut all_nodes_ok = true;
+    for h in handles {
+        if let Ok((nid, ok)) = h.await {
+            if !ok {
+                all_nodes_ok = false;
+            }
+            node_results.insert(format!("N{nid}"), json!(ok));
+        } else {
+            all_nodes_ok = false;
+        }
+    }
+
+    let status = if all_nodes_ok {
         StatusCode::OK
-    } else if !db_ok {
-        StatusCode::SERVICE_UNAVAILABLE
     } else {
         StatusCode::BAD_GATEWAY
     };
@@ -162,9 +196,9 @@ pub async fn demo_reset(
     (
         status,
         Json(json!({
-            "ok": overall_ok,
+            "ok": all_nodes_ok,
             "run_id": sanitized_req.new_run_id,
-            "db_truncated": db_ok,
+            "db_truncated": sanitized_req.clear_showtime_id.is_none(),
             "all_nodes_ok": all_nodes_ok,
             "nodes": node_results,
         })),
@@ -193,7 +227,7 @@ pub async fn demo_cs_config(
             .into_response();
     }
     if let Some(target) = req.target_node_id {
-        if !(1..=4).contains(&target) {
+        if !is_valid_node_id(target) {
             return (
                 StatusCode::BAD_REQUEST,
                 Json(json!({ "ok": false, "error": "INVALID_TARGET_NODE_ID" })),
@@ -259,7 +293,6 @@ pub async fn demo_cs_config(
         }
     }
 
-    // Bug #50: Include target_node_id on WS cs_config_updated so Dashboard knows scope!
     state.broadcast_ws(&json!({
         "type": "cs_config_updated",
         "target_node_id": req.target_node_id,
@@ -285,8 +318,8 @@ pub struct SandboxTriggerRequest {
 }
 
 /// Triggers parallel sandbox booking attempts across connected Laptops 1..4 to prove TC17 vs TC18 live!
-/// Hardened for #50 & #70: validates strict mode, explicit valid showtime_id & seat_id in DB,
-/// only targets reachable peers, and reports exact error codes.
+/// Hardened for #C7, #50 & #70: serialized via `sandbox_run_lock`, validates strict mode and DB room,
+/// parses `NodeHealthDto` to exclude `FaultKind::Dead` or mismatched `run_id` nodes.
 pub async fn demo_sandbox_run(
     State(state): State<Arc<MonitorState>>,
     Json(req): Json<SandboxTriggerRequest>,
@@ -295,6 +328,13 @@ pub async fn demo_sandbox_run(
         return (
             StatusCode::FORBIDDEN,
             Json(json!({ "error": "SANDBOX_CONTROLS_DISABLED" })),
+        )
+            .into_response();
+    }
+    if state.reset_in_progress.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "DEMO_RESET_IN_PROGRESS" })),
         )
             .into_response();
     }
@@ -320,7 +360,6 @@ pub async fn demo_sandbox_run(
             .into_response();
     }
 
-    // Verify (showtime_id, seat_id) belongs to the same room in PostgreSQL (#70)
     let seat_ok = sqlx::query_scalar::<_, i64>(
         "SELECT 1::bigint FROM showtimes sh JOIN seats st ON st.room_id = sh.room_id
          WHERE sh.id = $1 AND st.id = $2",
@@ -348,19 +387,25 @@ pub async fn demo_sandbox_run(
         }
     }
 
+    // #C7: Serialize concurrent sandbox clicks so they never wipe each other's barriers!
+    let _sandbox_guard = state.sandbox_run_lock.lock().await;
+    if state.reset_in_progress.load(Ordering::SeqCst) {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "DEMO_RESET_IN_PROGRESS" })),
+        )
+            .into_response();
+    }
+
     let mode = req.mode.as_str();
     let use_read_barrier = mode == "RA_OFF";
     let run_id = state.expected_run_id.read().await.clone();
 
-    // Only clear barriers matching this exact (run_id, showtime_id, seat_id) prefix (#50)
-    {
-        let prefix = format!("{run_id}:{showtime_id}:{seat_id}:");
-        state
-            .sandbox_barriers
-            .lock()
-            .await
-            .retain(|k, _| !k.starts_with(&prefix));
-    }
+    state
+        .sandbox_barriers
+        .lock()
+        .await
+        .remove(&(run_id.clone(), showtime_id, seat_id));
 
     let peers_snapshot = state.peers.read().await.clone();
     if peers_snapshot.is_empty() {
@@ -371,20 +416,31 @@ pub async fn demo_sandbox_run(
             .into_response();
     }
 
-    // Quick online probe so offline peers do NOT stall the RA_OFF read barrier for 3s (#50)
+    // #C7: Parse NodeHealthDto from each peer's /health and exclude FaultKind::Dead or stale run_id!
     let mut online_peers = Vec::new();
     let mut offline_ids = Vec::new();
     let mut probe_handles = Vec::new();
     for (nid, url) in peers_snapshot {
         let http = state.http.clone();
+        let expected_run = run_id.clone();
         probe_handles.push(tokio::spawn(async move {
-            let ok = http
+            let ok = match http
                 .get(format!("{url}/health"))
                 .timeout(Duration::from_millis(600))
                 .send()
                 .await
-                .map(|r| r.status().is_success())
-                .unwrap_or(false);
+            {
+                Ok(r) if r.status().is_success() => r
+                    .json::<NodeHealthDto>()
+                    .await
+                    .map(|h| {
+                        h.node_id == nid
+                            && h.active_fault != FaultKind::Dead
+                            && h.run_id == expected_run
+                    })
+                    .unwrap_or(false),
+                _ => false,
+            };
             (nid, url, ok)
         }));
     }

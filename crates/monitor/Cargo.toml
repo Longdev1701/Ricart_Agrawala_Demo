@@ -17,3 +17,7 @@ tower-http.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+node = { path = "../node" }
+ra-core = { path = "../ra-core" }

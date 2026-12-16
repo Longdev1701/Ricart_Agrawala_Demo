@@ -3,11 +3,16 @@ use crate::state::{lock_or_recover, MonitorState};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
 use axum::response::IntoResponse;
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::broadcast::error::RecvError;
+
+const WS_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const WS_PING_INTERVAL: Duration = Duration::from_secs(30);
 
 pub async fn ws_events(
     ws: WebSocketUpgrade,
@@ -28,6 +33,13 @@ async fn build_current_snapshot(state: &MonitorState) -> crate::projection::RunS
     }
 }
 
+async fn send_with_timeout(sender: &mut SplitSink<WebSocket, Message>, msg: Message) -> bool {
+    matches!(
+        tokio::time::timeout(WS_SEND_TIMEOUT, sender.send(msg)).await,
+        Ok(Ok(()))
+    )
+}
+
 async fn handle_socket(socket: WebSocket, state: Arc<MonitorState>) {
     let (mut sender, mut receiver) = socket.split();
 
@@ -41,15 +53,27 @@ async fn handle_socket(socket: WebSocket, state: Arc<MonitorState>) {
     if let Ok(init_txt) =
         serde_json::to_string(&json!({ "type": "snapshot", "snapshot": init_snap }))
     {
-        if sender.send(Message::Text(init_txt)).await.is_err() {
+        if !send_with_timeout(&mut sender, Message::Text(init_txt)).await {
             return;
         }
     }
 
-    // Bug #51: Single `tokio::select!` loop handles both outbound broadcast & inbound close frames,
-    // filters duplicates <= watermark_seq, and resends a fresh snapshot on `RecvError::Lagged`!
+    let mut ping_interval = tokio::time::interval(WS_PING_INTERVAL);
+    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.tick().await;
+    let mut awaiting_pong = false;
+
     loop {
         tokio::select! {
+            _ = ping_interval.tick() => {
+                if awaiting_pong {
+                    break;
+                }
+                awaiting_pong = true;
+                if !send_with_timeout(&mut sender, Message::Ping(Vec::new())).await {
+                    break;
+                }
+            }
             recv_res = rx.recv() => {
                 match recv_res {
                     Ok(msg) => {
@@ -61,23 +85,31 @@ async fn handle_socket(socket: WebSocket, state: Arc<MonitorState>) {
                                     watermark_seq = 0;
                                 }
                             } else if msg_type == "event" {
+                                // #C7: Strictly filter out stale-run events!
                                 let ev_run = val
                                     .get("event")
                                     .and_then(|e| e.get("run_id"))
                                     .and_then(|r| r.as_str());
+                                if ev_run != Some(current_run_id.as_str()) {
+                                    continue;
+                                }
                                 let ev_seq = val
                                     .get("ingest_seq")
                                     .and_then(|s| s.as_u64())
                                     .unwrap_or(0);
-                                if ev_run == Some(current_run_id.as_str()) {
-                                    if ev_seq <= watermark_seq {
-                                        continue;
-                                    }
-                                    watermark_seq = ev_seq;
+                                if ev_seq <= watermark_seq {
+                                    continue;
+                                }
+                                watermark_seq = ev_seq;
+                            } else if msg_type == "seat_updated" {
+                                // #C7: Strictly filter out stale-run seat_updated frames!
+                                let ev_run = val.get("run_id").and_then(|r| r.as_str());
+                                if ev_run != Some(current_run_id.as_str()) {
+                                    continue;
                                 }
                             }
                         }
-                        if sender.send(Message::Text(msg)).await.is_err() {
+                        if !send_with_timeout(&mut sender, Message::Text(msg)).await {
                             break;
                         }
                     }
@@ -86,7 +118,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<MonitorState>) {
                         watermark_seq = snap.watermark_seq;
                         current_run_id = snap.run_id.clone();
                         if let Ok(txt) = serde_json::to_string(&json!({ "type": "snapshot", "snapshot": snap })) {
-                            if sender.send(Message::Text(txt)).await.is_err() {
+                            if !send_with_timeout(&mut sender, Message::Text(txt)).await {
                                 break;
                             }
                         }
@@ -97,12 +129,18 @@ async fn handle_socket(socket: WebSocket, state: Arc<MonitorState>) {
             ws_in = receiver.next() => {
                 match ws_in {
                     Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
+                    Some(Ok(Message::Pong(_))) => {
+                        awaiting_pong = false;
+                    }
                     Some(Ok(Message::Ping(p))) => {
-                        if sender.send(Message::Pong(p)).await.is_err() {
+                        awaiting_pong = false;
+                        if !send_with_timeout(&mut sender, Message::Pong(p)).await {
                             break;
                         }
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => {
+                        awaiting_pong = false;
+                    }
                 }
             }
         }
