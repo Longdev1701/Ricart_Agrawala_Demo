@@ -9,12 +9,28 @@ export type JobStatus =
   | "PARTITION_BLOCKED"
   | "SYNCING";
 
+export type FaultMode = "RA_OFF" | "STRICT_RA" | "FD_LEASE";
+
+export type FaultKind = "NONE" | "DEAD" | "LAG_TIMEOUT" | "PACKET_LOSS" | "PARTITION";
+
+export type CsMode = "AUTO" | "MANUAL_HOLD";
+
+export interface ResourceIdDto {
+  showtime_id: number;
+  seat_id: number;
+}
+
+export interface ApiErrorResponse {
+  error?: string;
+  code?: string;
+}
+
 export interface MovieDto {
   id: number;
   title: string;
-  genre: string;
+  genre: string | null;
   duration_minutes: number;
-  poster_url: string;
+  poster_url: string | null;
 }
 
 export interface ShowtimeDto {
@@ -47,10 +63,18 @@ export interface SeatDto {
   ticket?: TicketDto | null;
 }
 
+export interface CreateBookingAccepted {
+  request_id: string;
+  status: JobStatus;
+  resource: ResourceIdDto;
+  resources?: ResourceIdDto[];
+  node_id?: number;
+}
+
 export interface BookingJobRecord {
   request_id: string;
-  resource: { showtime_id: number; seat_id: number };
-  resources?: { showtime_id: number; seat_id: number }[];
+  resource: ResourceIdDto;
+  resources?: ResourceIdDto[];
   customer_name: string;
   status: JobStatus;
   epoch: number;
@@ -67,6 +91,26 @@ export interface BookingJobRecord {
   double_booked_seats?: string[];
   error_code?: string | null;
   updated_at?: string;
+}
+
+export interface NodeFaultResponse {
+  ok: boolean;
+  fault: FaultKind;
+  is_synced: boolean;
+  rejoin_hung_strict_ra: boolean;
+}
+
+export interface ClusterConnectResponse {
+  ok: boolean;
+  run_id: string;
+  fault_mode: FaultMode;
+  cs_mode: CsMode;
+  cs_hold_ms: number;
+  lease_ttl_ms: number;
+  registered_url: string;
+  node_label?: string;
+  peers_version?: number;
+  peers: Record<string, string>;
 }
 
 export interface LocalLogEntry {
@@ -88,7 +132,7 @@ export interface PeerHealthDto {
 }
 
 export interface ResourceStatusDto {
-  resource: { showtime_id: number; seat_id: number };
+  resource: ResourceIdDto;
   state: "RELEASED" | "WANTED" | "HELD";
   active_request_id?: string | null;
   request_ts?: number | null;
@@ -110,9 +154,9 @@ export interface NodeStatusDto {
   clock: number;
   epoch: number;
   is_synced: boolean;
-  fault_mode: "RA_OFF" | "STRICT_RA" | "FD_LEASE";
-  active_fault: "NONE" | "DEAD" | "LAG_TIMEOUT" | "PACKET_LOSS" | "PARTITION";
-  cs_mode: "AUTO" | "MANUAL_HOLD";
+  fault_mode: FaultMode;
+  active_fault: FaultKind;
+  cs_mode: CsMode;
   cs_hold_ms: number;
   lease_ttl_ms: number;
   demo_fault_controls: boolean;
@@ -127,10 +171,22 @@ export interface MonitorProbeInfo {
   bind_addr: string;
   lan_urls: string[];
   run_id: string;
-  fault_mode?: "RA_OFF" | "STRICT_RA" | "FD_LEASE";
-  cs_mode?: "AUTO" | "MANUAL_HOLD";
+  fault_mode?: FaultMode;
+  cs_mode?: CsMode;
   cs_hold_ms?: number;
   lease_ttl_ms?: number;
   registered_nodes: Record<string, string>;
   node_labels?: Record<string, string>;
+}
+
+export interface ExtensionJobEventDetail {
+  requestId?: string;
+  request_id?: string;
+  showtimeId?: number;
+  showtime_id?: number;
+  seatIds?: number[];
+  seat_ids?: number[];
+  resources?: ResourceIdDto[];
+  customerName?: string;
+  customer_name?: string;
 }
