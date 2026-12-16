@@ -1,3 +1,15 @@
+export type FaultMode = "RA_OFF" | "STRICT_RA" | "FD_LEASE";
+export type CsMode = "AUTO" | "MANUAL_HOLD";
+export type FaultKind = "NONE" | "DEAD" | "LAG_TIMEOUT" | "PACKET_LOSS" | "PARTITION";
+export type MutexStatus = "OBSERVING" | "PASS" | "INCONCLUSIVE" | "FAIL";
+export type SeatDbStatus = "AVAILABLE" | "SOLD" | "DOUBLE_BOOKED";
+export type FlyingPacketType = "REQUEST" | "REPLY" | "DB" | "JOIN";
+
+export interface ResourceId {
+  showtime_id: number;
+  seat_id: number;
+}
+
 export interface ShowtimeDto {
   id: number;
   movie_id: number;
@@ -8,19 +20,47 @@ export interface ShowtimeDto {
   price_vnd: number;
 }
 
+export interface TicketDto {
+  ticket_id: string;
+  request_id: string;
+  showtime_id: number;
+  seat_id: number;
+  seat_label: string;
+  booked_by_node: number;
+  customer_name: string;
+  price_vnd: number;
+  created_at: string;
+}
+
+export interface HolderOverlay {
+  node_id: number;
+  request_ts: number;
+  request_id: string;
+}
+
+export interface WaiterOverlay {
+  node_id: number;
+  request_ts: number;
+  request_id: string;
+}
+
+export interface RaSeatOverlay {
+  held_by?: HolderOverlay | null;
+  wanted_by: WaiterOverlay[];
+}
+
 export interface LiveSeatDto {
   seat_id: number;
   label: string;
-  db_status: "AVAILABLE" | "SOLD" | "DOUBLE_BOOKED";
-  ra_overlay: {
-    held_by?: { node_id: number; request_ts: number; request_id: string } | null;
-    wanted_by: { node_id: number; request_ts: number; request_id: string }[];
-  };
-  ticket?: {
-    ticket_id: string;
-    booked_by_node: number;
-    customer_name: string;
-  } | null;
+  db_status: SeatDbStatus;
+  ra_overlay: RaSeatOverlay;
+  ticket?: TicketDto | null;
+}
+
+export interface LiveSeatMapResponse {
+  showtime_id: number;
+  run_id: string;
+  seats: LiveSeatDto[];
 }
 
 export interface TelemetryEvent {
@@ -35,7 +75,7 @@ export interface TelemetryEvent {
   peer_id?: number | null;
   request_id?: string | null;
   message_id?: string | null;
-  resource?: { showtime_id: number; seat_id: number } | null;
+  resource?: ResourceId | null;
   local_time: string;
   data: Record<string, unknown>;
 }
@@ -54,8 +94,8 @@ export interface ObservedNode {
   last_seen: string;
   active_members: number[];
   state: string;
-  active_resource?: { showtime_id: number; seat_id: number } | null;
-  active_resources?: { showtime_id: number; seat_id: number }[];
+  active_resource?: ResourceId | null;
+  active_resources?: ResourceId[];
   request_ts?: number | null;
   replies_received?: number;
   replies_expected?: number;
@@ -67,7 +107,7 @@ export interface RunSnapshot {
   run_id: string;
   watermark_seq: number;
   ingest_enabled: boolean;
-  mutex_status: string;
+  mutex_status: MutexStatus | string;
   mutex_detail: string;
   unique_requests: number;
   unique_replies: number;
@@ -75,6 +115,7 @@ export interface RunSnapshot {
   booking_rejected: number;
   booking_error: number;
   nodes: ObservedNode[];
+  overlays: Record<string, RaSeatOverlay>;
   recent_events: IngestedEvent[];
 }
 
@@ -92,7 +133,22 @@ export interface RunMetrics {
   p95_wait_ms: number;
   p50_cs_ms: number;
   p95_cs_ms: number;
-  cs_check: string;
+  cs_check: MutexStatus | string;
+}
+
+export interface NodeConnectivityDto {
+  node_id: number;
+  node_label?: string;
+  url: string;
+  monitor_reachable: boolean;
+  rtt_ms?: number | null;
+  run_id?: string | null;
+  run_id_match: boolean;
+  storage_reachable: boolean;
+  epoch?: number | null;
+  fault_mode?: FaultMode | string | null;
+  active_fault?: FaultKind | string | null;
+  last_heartbeat_ms_ago?: number | null;
 }
 
 export interface ConnectivityReportDto {
@@ -100,20 +156,7 @@ export interface ConnectivityReportDto {
   expected_run_id: string;
   db_ready: boolean;
   ingest_enabled: boolean;
-  nodes: {
-    node_id: number;
-    node_label?: string;
-    url: string;
-    monitor_reachable: boolean;
-    rtt_ms?: number | null;
-    run_id?: string | null;
-    run_id_match: boolean;
-    storage_reachable: boolean;
-    epoch?: number | null;
-    fault_mode?: string | null;
-    active_fault?: string | null;
-    last_heartbeat_ms_ago?: number | null;
-  }[];
+  nodes: NodeConnectivityDto[];
   mesh_matrix: Record<string, Record<string, boolean>>;
   mesh_ok_links: number;
   mesh_total_links: number;
@@ -123,10 +166,101 @@ export interface MonitorInfoDto {
   bind_addr: string;
   lan_urls: string[];
   run_id: string;
-  fault_mode: "RA_OFF" | "STRICT_RA" | "FD_LEASE";
-  cs_mode: "AUTO" | "MANUAL_HOLD";
+  fault_mode: FaultMode;
+  cs_mode: CsMode;
   cs_hold_ms: number;
   lease_ttl_ms: number;
   registered_nodes: Record<string, string>;
   node_labels?: Record<string, string>;
+}
+
+export interface WsSnapshotMessage {
+  type: "snapshot";
+  snapshot: RunSnapshot;
+}
+
+export interface WsEventMessage {
+  type: "event";
+  ingest_seq: number;
+  event: TelemetryEvent;
+}
+
+export interface WsSeatUpdatedMessage {
+  type: "seat_updated";
+  run_id?: string;
+  showtime_id: number;
+  seat_id: number;
+  db_status?: SeatDbStatus;
+  ticket?: TicketDto | null;
+  sandbox_mode?: string;
+  node_id?: number;
+  success_count?: number;
+}
+
+export interface WsClusterUpdatedMessage {
+  type: "cluster_updated";
+  node_id?: number;
+  node_label?: string;
+  registered_url?: string;
+  peers_version?: number;
+  peers?: Record<string, string>;
+  node_labels?: Record<string, string>;
+}
+
+export interface WsCsConfigUpdatedMessage {
+  type: "cs_config_updated";
+  target_node_id?: number | null;
+  cs_mode?: CsMode;
+  cs_hold_ms?: number;
+  lease_ttl_ms?: number;
+  release_held?: boolean;
+}
+
+export interface WsDemoResetMessage {
+  type: "demo_reset";
+  run_id?: string;
+  fault_mode?: FaultMode;
+  cs_mode?: CsMode;
+  cs_hold_ms?: number;
+  lease_ttl_ms?: number;
+}
+
+export interface WsIngestToggledMessage {
+  type: "ingest_toggled";
+  enabled: boolean;
+}
+
+export type MonitorWsMessage =
+  | WsSnapshotMessage
+  | WsEventMessage
+  | WsSeatUpdatedMessage
+  | WsClusterUpdatedMessage
+  | WsCsConfigUpdatedMessage
+  | WsDemoResetMessage
+  | WsIngestToggledMessage;
+
+export interface DemoResetResponse {
+  ok?: boolean;
+  error?: string;
+  run_id?: string;
+  db_truncated?: boolean;
+  all_nodes_ok?: boolean;
+  nodes?: Record<string, boolean>;
+}
+
+export interface CsConfigDraftPayload {
+  targetNodeId: number | null;
+  csMode: CsMode;
+  csHoldMs: number;
+  leaseTtlMs: number;
+}
+
+export interface SandboxRunResponse {
+  mode?: string;
+  showtime_id?: number;
+  seat_id?: number;
+  participants?: number;
+  success_count?: number;
+  outcomes?: Record<string, string>;
+  error?: string;
 }
