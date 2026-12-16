@@ -34,8 +34,7 @@
   "content_scripts": [
     {
       "matches": [
-        "http://*/*",
-        "https://*/*"
+        "http://*/*"
       ],
       "js": [
         "precision-timer.js",

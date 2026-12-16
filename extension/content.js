@@ -10,6 +10,34 @@
  */
 (function initRaSyncContent() {
   "use strict";
+
+  function isLocalOrLanHost(hostname) {
+    const h = String(hostname || "").toLowerCase().replace(/^\[|\]$/g, "");
+    if (!h) return false;
+    if (h === "localhost" || h === "::1" || h === "0.0.0.0" || h.endsWith(".local")) {
+      return true;
+    }
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    if (!m) return false;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    const c = Number(m[3]);
+    const d = Number(m[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 169 && b === 254)
+    );
+  }
+
+  // Zero work on public websites unless explicitly activated from popup on this tab
+  if (!window.__RA_SYNC_MANUAL_INJECT__ && !isLocalOrLanHost(window.location.hostname)) {
+    return;
+  }
+
   if (window.__RA_SYNC_EXT_LOADED__) return;
   window.__RA_SYNC_EXT_LOADED__ = true;
 
@@ -25,7 +53,21 @@
       ? crypto.randomUUID().slice(0, 12)
       : Math.random().toString(36).slice(2, 12));
 
-  const clockRes = PT.measureClockResolution();
+  let clockRes = null;
+  function getClockRes() {
+    if (!clockRes) {
+      clockRes = PT.measureClockResolution();
+    }
+    return clockRes;
+  }
+
+  function fetchWithTimeout(url, options = {}, timeoutMs = 4000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    return fetch(url, { ...options, signal: ctrl.signal }).finally(() => {
+      clearTimeout(timer);
+    });
+  }
 
   const state = {
     role: "UNKNOWN", // "NODE" | "CONTROLLER" | "CUSTOM"
@@ -298,10 +340,7 @@
       renderHud();
     }
     try {
-      const ctrl = new AbortController();
-      const t = setTimeout(() => ctrl.abort(), 1800);
-      const res = await fetch("/api/node/status", { signal: ctrl.signal });
-      clearTimeout(t);
+      const res = await fetchWithTimeout("/api/node/status", {}, 1800);
       if (!res.ok) return;
       const d = await res.json();
       if (typeof d.node_id !== "number") return;
@@ -346,44 +385,11 @@
     }
   }
 
-  async function detectRoleAndInit() {
-    const title = document.title || "";
-    const hasSeatGrid = Boolean(document.querySelector(".seat-grid"));
-    const isMonitorPage =
-      /Monitor|Storage Gateway/i.test(title) ||
-      Boolean(document.querySelector(".monitor-shell, .topo-svg"));
-    if (isMonitorPage) {
-      state.role = "CONTROLLER";
-      state.activated = true;
-      state.hubUrl = normalizeHubWsUrl(window.location.origin);
-    } else if (title.includes("Booking Client") || hasSeatGrid) {
-      state.role = "NODE";
-      state.activated = true;
-    } else {
-      // Lightweight probe only on localhost / LAN ports 8080..8095
-      const port = Number(window.location.port || 0);
-      if (port >= 8080 && port <= 8095) {
-        try {
-          const r = await fetch("/api/node/status");
-          if (r.ok) {
-            const d = await r.json();
-            if (typeof d.node_id === "number") {
-              state.role = "NODE";
-              state.activated = true;
-              state.nodeId = d.node_id;
-              state.nodeLabel = d.node_label || `Máy N${d.node_id}`;
-              state.monitorUrl = d.monitor_url || "";
-              state.faultMode = d.fault_mode || null;
-              state.clusterConnected = Boolean(d.cluster_connected);
-            }
-          }
-        } catch {
-          /* ignore */
-        }
-      }
-    }
+  let settingsLoaded = false;
 
-    // Load saved settings
+  async function ensureSettingsLoaded() {
+    if (settingsLoaded) return;
+    settingsLoaded = true;
     try {
       const resp = await chrome.runtime.sendMessage({ type: "GET_SETTINGS" });
       if (resp && resp.ok && resp.settings) {
@@ -405,6 +411,53 @@
     } catch {
       /* ignore */
     }
+  }
+
+  async function detectRoleAndInit() {
+    const title = document.title || "";
+    const hasSeatGrid = Boolean(document.querySelector(".seat-grid"));
+    const isMonitorPage =
+      /Distributed Cinema.*(Monitor|Storage Gateway)/i.test(title) ||
+      (/Monitor|Storage Gateway/i.test(title) && Boolean(document.querySelector(".shell"))) ||
+      Boolean(document.querySelector(".shell .topo-wrap, .topo-wrap"));
+    if (isMonitorPage) {
+      state.role = "CONTROLLER";
+      state.activated = true;
+      state.hubUrl = normalizeHubWsUrl(window.location.origin);
+    } else if (title.includes("Booking Client") || hasSeatGrid) {
+      state.role = "NODE";
+      state.activated = true;
+    } else {
+      // Lightweight probe only on localhost / LAN ports 8080..8095
+      const port = Number(window.location.port || 0);
+      if (port >= 8080 && port <= 8095) {
+        try {
+          const r = await fetchWithTimeout("/api/node/status", {}, 4000);
+          if (r.ok) {
+            const d = await r.json();
+            if (typeof d.node_id === "number") {
+              state.role = "NODE";
+              state.activated = true;
+              state.nodeId = d.node_id;
+              state.nodeLabel = d.node_label || `Máy N${d.node_id}`;
+              state.monitorUrl = d.monitor_url || "";
+              state.faultMode = d.fault_mode || null;
+              state.clusterConnected = Boolean(d.cluster_connected);
+            }
+          }
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+
+    if (!state.activated) {
+      return;
+    }
+
+    // Measure clock resolution & load saved settings ONLY after confirming Distributed Cinema
+    getClockRes();
+    await ensureSettingsLoaded();
 
     if (state.role === "NODE") {
       await pollNodeStatus();
@@ -413,12 +466,10 @@
       state.hubUrl = normalizeHubWsUrl(window.location.origin);
     }
 
-    if (state.activated) {
-      extLog("Initialized:", { role: state.role, nodeId: state.nodeId, syncMode: state.syncMode, hubUrl: state.hubUrl });
-      mountHud();
-      if (state.syncMode === "LAN" && state.hubUrl) {
-        connectLanHub(state.hubUrl);
-      }
+    extLog("Initialized:", { role: state.role, nodeId: state.nodeId, syncMode: state.syncMode, hubUrl: state.hubUrl });
+    mountHud();
+    if (state.syncMode === "LAN" && state.hubUrl) {
+      connectLanHub(state.hubUrl);
     }
   }
 
@@ -454,7 +505,7 @@
       clock_offset_ms: state.clockSync ? state.clockSync.offsetMs : null,
       rtt_min_ms: state.clockSync ? state.clockSync.minRttMs : null,
       jitter_ms: state.clockSync ? state.clockSync.jitterMs : null,
-      clock_res_ms: clockRes.medianStepMs,
+      clock_res_ms: getClockRes().medianStepMs,
       selected_seats: getSelectedSeatLabels(),
       ready: true,
     });
@@ -695,7 +746,11 @@
         /* ignore */
       }
       state.activeFire = null;
-      showBanner("CANCEL", `[HUY] ${reasonText}`, "", "warn", 2500);
+      showBanner("CANCEL", reasonText, "", "warn", 2500, {
+        icon: "cancel",
+        label: "HỦY",
+        cls: "warn",
+      });
       renderHud();
     }
   }
@@ -757,7 +812,7 @@
       try {
         let stId = prep.showtimeId;
         if (!stId) {
-          const rSt = await fetch("/api/showtimes");
+          const rSt = await fetchWithTimeout("/api/showtimes", {}, 4000);
           if (rSt.ok) {
             const list = await rSt.json();
             if (Array.isArray(list) && list.length > 0) stId = list[0].id;
@@ -769,7 +824,7 @@
           prep.error = "NO_SHOWTIME";
           return prep;
         }
-        const rSeats = await fetch(`/api/showtimes/${stId}/seats`);
+        const rSeats = await fetchWithTimeout(`/api/showtimes/${stId}/seats`, {}, 4000);
         if (!rSeats.ok) {
           prep.ok = false;
           prep.error = `SEATS_HTTP_${rSeats.status}`;
@@ -793,6 +848,7 @@
           `Guest N${state.nodeId ?? 1}`;
         const cid = safeUuid();
         prep.clientRequestId = cid;
+        prep.seatIds = seatIds;
         prep.prebuiltBody = JSON.stringify({
           showtime_id: stId,
           seat_id: seatIds[0],
@@ -843,7 +899,8 @@
     baseReport,
     prevJobId,
     directRequestId,
-    directFetchPromise
+    directFetchPromise,
+    directMeta
   ) {
     let requestId = directRequestId || null;
 
@@ -858,6 +915,25 @@
           } catch {
             /* ignore */
           }
+          try {
+            const showtimeId = Number.isFinite(directMeta?.showtimeId)
+              ? Number(directMeta.showtimeId)
+              : null;
+            const seatIds = Array.isArray(directMeta?.seatIds)
+              ? directMeta.seatIds.map((id) => Number(id)).filter(Number.isFinite)
+              : [];
+            window.dispatchEvent(
+              new CustomEvent("dc-extension-job", {
+                detail: {
+                  requestId: String(requestId),
+                  showtimeId,
+                  seatIds,
+                },
+              })
+            );
+          } catch {
+            /* ignore */
+          }
         } else {
           const finalRep = {
             ...baseReport,
@@ -867,10 +943,11 @@
           emitFireReport(mode, finalRep);
           showBanner(
             "DONE",
-            `[LOI] ${finalRep.outcome}`,
+            finalRep.outcome,
             `Spin err ${PT.fmtSignedMs(baseReport.spin_error_ms)}`,
             "err",
-            6000
+            6000,
+            { icon: "err", label: "LỖI", cls: "err" }
           );
           return;
         }
@@ -881,6 +958,14 @@
           error_code: String(e).slice(0, 48),
         };
         emitFireReport(mode, finalRep);
+        showBanner(
+          "DONE",
+          finalRep.error_code || "FETCH_ERROR",
+          `Spin err ${PT.fmtSignedMs(baseReport.spin_error_ms)}`,
+          "err",
+          6000,
+          { icon: "err", label: "LỖI", cls: "err" }
+        );
         return;
       }
     } else if (state.role === "NODE") {
@@ -896,7 +981,7 @@
         loops += 1;
         if (loops % 10 === 0) {
           try {
-            const sr = await fetch("/api/node/status");
+            const sr = await fetchWithTimeout("/api/node/status", {}, 4000);
             if (sr.ok) {
               const sd = await sr.json();
               const activeRes = (sd.resources || []).find((x) => x.active_request_id && x.active_request_id !== prevJobId);
@@ -930,33 +1015,53 @@
     ]);
     const pollEnd = Date.now() + 20000;
     let lastRec = null;
+    let lastReportedKey = null;
 
     while (Date.now() < pollEnd) {
       try {
-        const r = await fetch(`/api/booking-requests/${requestId}`);
+        const r = await fetchWithTimeout(`/api/booking-requests/${requestId}`, {}, 4000);
         if (r.ok) {
           const rec = await r.json();
           lastRec = rec;
-          const partial = {
-            ...baseReport,
-            request_id: requestId,
-            request_ts: rec.request_ts ?? null,
-            epoch: rec.epoch ?? null,
-            fencing_token: rec.fencing_token ?? null,
-            outcome: rec.status,
-            error_code: rec.error_code ?? null,
-          };
-          emitFireReport(mode, partial);
+          const repliesReceived = rec.replies_received ?? null;
+          const reportKey = JSON.stringify([
+            rec.status ?? null,
+            repliesReceived,
+            rec.request_ts ?? null,
+            rec.error_code ?? null,
+          ]);
+          const isTerminal = terminal.has(rec.status);
 
-          if (terminal.has(rec.status)) {
+          if (reportKey !== lastReportedKey || isTerminal) {
+            lastReportedKey = reportKey;
+            const partial = {
+              ...baseReport,
+              request_id: requestId,
+              request_ts: rec.request_ts ?? null,
+              replies_received: repliesReceived,
+              epoch: rec.epoch ?? null,
+              fencing_token: rec.fencing_token ?? null,
+              outcome: rec.status,
+              error_code: rec.error_code ?? null,
+            };
+            emitFireReport(mode, partial);
+          }
+
+          if (isTerminal) {
             const tone = rec.status === "SUCCESS" ? "ok" : "err";
-            const tag = rec.status === "SUCCESS" ? "[OK]" : rec.status === "SEAT_TAKEN" ? "[TAKEN]" : "[WARN]";
+            const badge =
+              rec.status === "SUCCESS"
+                ? { icon: "ok", label: "OK", cls: "ok" }
+                : rec.status === "SEAT_TAKEN"
+                ? { icon: "err", label: "TAKEN", cls: "err" }
+                : { icon: "warn", label: "WARN", cls: "warn" };
             showBanner(
               "DONE",
-              `${tag} ${rec.status}${rec.request_ts != null ? ` (Lamport ts=${rec.request_ts})` : ""}`,
+              `${rec.status}${rec.request_ts != null ? ` (Lamport ts=${rec.request_ts})` : ""}`,
               `Spin err ${PT.fmtSignedMs(baseReport.spin_error_ms)} | N${state.nodeId ?? "?"}`,
               tone,
-              8000
+              8000,
+              badge
             );
             return;
           }
@@ -968,12 +1073,22 @@
     }
 
     if (lastRec) {
-      emitFireReport(mode, {
-        ...baseReport,
-        request_id: requestId,
-        request_ts: lastRec.request_ts ?? null,
-        outcome: lastRec.status || "TIMEOUT",
-      });
+      const timeoutKey = JSON.stringify([
+        lastRec.status || "TIMEOUT",
+        lastRec.replies_received ?? null,
+        lastRec.request_ts ?? null,
+        lastRec.error_code ?? "POLL_TIMEOUT",
+      ]);
+      if (timeoutKey !== lastReportedKey) {
+        emitFireReport(mode, {
+          ...baseReport,
+          request_id: requestId,
+          request_ts: lastRec.request_ts ?? null,
+          replies_received: lastRec.replies_received ?? null,
+          error_code: lastRec.error_code ?? "POLL_TIMEOUT",
+          outcome: lastRec.status || "TIMEOUT",
+        });
+      }
     }
   }
 
@@ -1109,7 +1224,7 @@
           }
         }
 
-        // ===== HOT PATH: T = 0.000 ms =====
+        // ===== HOT PATH: T = 0.000 ms (measured honestly AFTER prepareForFire completes) =====
         const prevJobId =
           state.role === "NODE"
             ? localStorage.getItem("dc_active_request_id")
@@ -1117,18 +1232,29 @@
         let triggerStatus = "PENDING";
         let directFetchPromise = null;
         let directRequestId = null;
+        let firePerfMs = performance.now();
 
         const prep = preparedResult;
         if (cmd.trigger_method === "DIRECT_API" && state.role === "NODE") {
           if (prep && prep.ok && prep.prebuiltBody) {
             directRequestId = prep.clientRequestId;
-            extLog(`FIRE [${fireId}] DIRECT_API POST /api/bookings`, { seats: prep.resolvedSeatLabels, spinErrMs: spinRes.spinErrorMs });
-            directFetchPromise = fetch("/api/bookings", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: prep.prebuiltBody,
+            firePerfMs = performance.now();
+            directFetchPromise = fetchWithTimeout(
+              "/api/bookings",
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: prep.prebuiltBody,
+              },
+              4000
+            );
+            extLog(`FIRE [${fireId}] DIRECT_API POST /api/bookings`, {
+              seats: prep.resolvedSeatLabels,
+              spinErrMs: spinRes.spinErrorMs,
+              fireErrMs: firePerfMs - targetPerfMs,
             });
           } else {
+            firePerfMs = performance.now();
             triggerStatus = prep?.error || "DIRECT_PREP_FAILED";
             extLog(`FIRE [${fireId}] DIRECT_API skipped:`, triggerStatus, prep);
           }
@@ -1136,9 +1262,11 @@
           const btn =
             findBookingSubmitButton(cmd.custom_selector) || (prep && prep.button);
           if (!btn) {
+            firePerfMs = performance.now();
             triggerStatus = "NO_BUTTON";
             extLog(`FIRE [${fireId}] DOM_CLICK failed: NO_BUTTON`);
           } else if (btn.disabled) {
+            firePerfMs = performance.now();
             const unavail = prep?.seatCheck?.unavailable || [];
             const missing = prep?.seatCheck?.missing || [];
             const btnTitle = (btn.getAttribute("title") || "").trim();
@@ -1155,17 +1283,25 @@
             }
             extLog(`FIRE [${fireId}] DOM_CLICK blocked (btn.disabled):`, triggerStatus, { btnText: btn.textContent?.trim(), btnTitle });
           } else {
-            extLog(`FIRE [${fireId}] DOM_CLICK -> btn.click()`, { btnText: btn.textContent?.trim(), seats: getSelectedSeatLabels(), spinErrMs: spinRes.spinErrorMs });
+            firePerfMs = performance.now();
             btn.click();
             triggerStatus = state.role === "NODE" ? "PENDING" : "CLICKED";
+            extLog(`FIRE [${fireId}] DOM_CLICK -> btn.click()`, {
+              btnText: btn.textContent?.trim(),
+              seats: getSelectedSeatLabels(),
+              spinErrMs: spinRes.spinErrorMs,
+              fireErrMs: firePerfMs - targetPerfMs,
+            });
           }
         }
         // ===== END HOT PATH =====
 
         const actualTimelineMs =
           mode === "LAN" && state.clockSync
-            ? spinRes.estimatedPerfMs + state.clockSync.offsetMs
-            : performance.timeOrigin + spinRes.estimatedPerfMs;
+            ? firePerfMs + state.clockSync.offsetMs
+            : performance.timeOrigin + firePerfMs;
+        const prepDelayMs = Math.max(0, firePerfMs - spinRes.actualPerfMs);
+        const fireErrorMs = firePerfMs - targetPerfMs;
 
         state.activeFire = null;
 
@@ -1184,6 +1320,9 @@
           intended_server_ms: intendedTimelineMs,
           actual_fire_server_ms: actualTimelineMs,
           spin_error_ms: spinRes.spinErrorMs,
+          fire_error_ms: fireErrorMs,
+          prep_delay_ms: prepDelayMs,
+          estimated_sub_tick_ms: spinRes.estimatedSubTickMs ?? null,
           clock_step_ms: spinRes.clockStepMs,
           used_sub_tick: spinRes.usedSubTick,
           rtt_min_ms: state.clockSync ? state.clockSync.minRttMs : 0,
@@ -1198,7 +1337,7 @@
         if (triggerStatus === "PENDING" || triggerStatus === "CLICKED") {
           showBanner(
             "FIRED",
-            `ĐÃ NHẤN! (${PT.fmtSignedMs(spinRes.spinErrorMs, 3)})`,
+            `ĐÃ NHẤN! (${PT.fmtSignedMs(fireErrorMs, 3)})`,
             triggerStatus === "CLICKED"
               ? `Đã click nút mục tiêu`
               : `Đang chờ kết quả RA từ Node ${state.nodeId ?? "?"}...`,
@@ -1211,7 +1350,11 @@
               report,
               prevJobId,
               directRequestId,
-              directFetchPromise
+              directFetchPromise,
+              {
+                showtimeId: prep?.showtimeId ?? null,
+                seatIds: prep?.seatIds ?? [],
+              }
             );
           }
         } else {
@@ -1423,8 +1566,15 @@
   let shadowRoot = null;
   let hudEls = {};
 
-  function showBanner(phase, text, sub = "", tone = "info", autoHideMs = 0) {
-    state.bannerState = { phase, text, sub, tone };
+  const BANNER_BADGE_ICONS = {
+    ok: `<svg class="b-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="9 12 11.5 14.5 16 9.5"/></svg>`,
+    err: `<svg class="b-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>`,
+    cancel: `<svg class="b-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg>`,
+    warn: `<svg class="b-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`,
+  };
+
+  function showBanner(phase, text, sub = "", tone = "info", autoHideMs = 0, badge = null) {
+    state.bannerState = { phase, text, sub, tone, badge };
     if (state.bannerHideTimer) {
       clearTimeout(state.bannerHideTimer);
       state.bannerHideTimer = null;
@@ -1444,9 +1594,15 @@
       hudEls.banner.classList.add("hidden");
       return;
     }
-    const { text, sub, tone } = state.bannerState;
+    const { text, sub, tone, badge } = state.bannerState;
     hudEls.banner.className = `banner tone-${tone}`;
-    hudEls.bannerMain.textContent = text;
+    if (badge && badge.label) {
+      const svg = BANNER_BADGE_ICONS[badge.icon] || BANNER_BADGE_ICONS.warn;
+      const cls = ["ok", "err", "warn", "info"].includes(badge.cls) ? badge.cls : "info";
+      hudEls.bannerMain.innerHTML = `<span class="banner-badge ${cls}">${svg}<span>${escapeHtml(badge.label)}</span></span><span>${escapeHtml(text)}</span>`;
+    } else {
+      hudEls.bannerMain.textContent = text;
+    }
     hudEls.bannerSub.textContent = sub || "";
   }
 
@@ -1520,7 +1676,17 @@
         .banner.tone-spin .banner-sub { color: #d4d4d8; }
         .banner.tone-ok { border-color: #15803d; }
         .banner.tone-err { border-color: #b91c1c; }
-        .banner-main { font-size: 18px; font-weight: 700; }
+        .banner-main { font-size: 16px; font-weight: 700; display: inline-flex; align-items: center; justify-content: center; gap: 7px; flex-wrap: wrap; }
+        .banner-badge {
+          display: inline-flex; align-items: center; gap: 4px;
+          padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700;
+          border: 1px solid currentColor; line-height: 1.2; flex-shrink: 0;
+        }
+        .banner-badge.ok { color: #15803d; background: #f0fdf4; border-color: #86efac; }
+        .banner-badge.err { color: #b91c1c; background: #fef2f2; border-color: #fca5a5; }
+        .banner-badge.warn { color: #a16207; background: #fefce8; border-color: #fde047; }
+        .banner-badge.info { color: #1d4ed8; background: #eff6ff; border-color: #93c5fd; }
+        .b-ic { width: 12px; height: 12px; flex-shrink: 0; }
         .banner-sub { font-size: 11px; color: #52525b; margin-top: 2px; }
 
         .pill {
@@ -2219,10 +2385,11 @@
     hudEls.lanErr.classList.toggle("hidden", !state.wsError);
     hudEls.lanErr.textContent = state.wsError || "";
 
+    const stepMs = getClockRes().medianStepMs;
     if (state.clockSync) {
-      hudEls.clockStats.textContent = `RTT ${state.clockSync.minRttMs.toFixed(2)}ms | ±${state.clockSync.jitterMs.toFixed(2)}ms | Tick ${clockRes.medianStepMs.toFixed(3)}ms`;
+      hudEls.clockStats.textContent = `RTT ${state.clockSync.minRttMs.toFixed(2)}ms | ±${state.clockSync.jitterMs.toFixed(2)}ms | Tick ${stepMs.toFixed(3)}ms`;
     } else {
-      hudEls.clockStats.textContent = `Tick ${clockRes.medianStepMs.toFixed(3)}ms`;
+      hudEls.clockStats.textContent = `Tick ${stepMs.toFixed(3)}ms`;
     }
 
     hudEls.peerCount.textContent = String(state.lanPeers.length);
@@ -2331,7 +2498,11 @@
         wsStatus: state.wsStatus,
         hubUrl: state.hubUrl,
         clockSync: state.clockSync,
-        clockResMs: clockRes.medianStepMs,
+        clockResMs: state.activated
+          ? getClockRes().medianStepMs
+          : clockRes
+          ? clockRes.medianStepMs
+          : null,
         customSelector: state.customSelector,
       });
       return false;
@@ -2340,10 +2511,13 @@
     if (msg.type === "ACTIVATE_ON_PAGE") {
       if (state.role === "UNKNOWN") state.role = "CUSTOM";
       state.activated = true;
-      mountHud();
-      state.panelOpen = true;
-      renderHud();
-      if (hudEls.positionPanelNearPill) requestAnimationFrame(hudEls.positionPanelNearPill);
+      getClockRes();
+      ensureSettingsLoaded().then(() => {
+        mountHud();
+        state.panelOpen = true;
+        renderHud();
+        if (hudEls.positionPanelNearPill) requestAnimationFrame(hudEls.positionPanelNearPill);
+      });
       sendResponse({ ok: true, role: state.role });
       return false;
     }
@@ -2352,7 +2526,15 @@
       if (!state.activated) {
         if (state.role === "UNKNOWN") state.role = "CUSTOM";
         state.activated = true;
-        mountHud();
+        getClockRes();
+        ensureSettingsLoaded().then(() => {
+          mountHud();
+          state.panelOpen = true;
+          renderHud();
+          if (hudEls.positionPanelNearPill) requestAnimationFrame(hudEls.positionPanelNearPill);
+        });
+        sendResponse({ ok: true, panelOpen: true });
+        return false;
       }
       state.panelOpen = !state.panelOpen;
       renderHud();
@@ -2367,7 +2549,15 @@
       if (!state.activated) {
         if (state.role === "UNKNOWN") state.role = "CUSTOM";
         state.activated = true;
-        mountHud();
+        getClockRes();
+        ensureSettingsLoaded().then(() => {
+          mountHud();
+          state.panelOpen = false;
+          renderHud();
+          startElementPicker();
+        });
+        sendResponse({ ok: true });
+        return false;
       }
       state.panelOpen = false;
       renderHud();

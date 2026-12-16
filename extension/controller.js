@@ -33,9 +33,23 @@
     runs: new Map(),
     runOrder: [],
     activeRunId: null,
+    lastInitiatedFireId: null,
     countdownTimer: null,
     activityLogs: [],
   };
+
+  let copyCsvResetTimer = null;
+
+  const MONITOR_LOCALHOST_403_MSG =
+    "Monitor Dashboard API chỉ cho phép truy cập từ localhost trên Laptop 5 (HTTP 403). Hãy mở Bảng điều khiển trên Laptop 5 với ws://127.0.0.1:8090/ws/sync, hoặc nhập mã ghế thủ công (vd: A05).";
+
+  function fetchWithTimeout(url, options = {}, timeoutMs = 4000) {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+    return fetch(url, { ...options, signal: ctrl.signal }).finally(() => {
+      clearTimeout(timer);
+    });
+  }
 
   function ctrlLog(level, message, extra) {
     const now = new Date();
@@ -126,7 +140,12 @@
   async function loadShowtimesFromHttpBase(httpBase) {
     if (!httpBase) return;
     try {
-      const r = await fetch(`${httpBase}/api/showtimes`);
+      const r = await fetchWithTimeout(`${httpBase}/api/showtimes`, {}, 4000);
+      if (r.status === 403) {
+        $("time-err").textContent = MONITOR_LOCALHOST_403_MSG;
+        ctrlLog("warn", MONITOR_LOCALHOST_403_MSG);
+        return;
+      }
       if (!r.ok) return;
       const list = await r.json();
       if (!Array.isArray(list) || list.length === 0) return;
@@ -142,7 +161,7 @@
           .join("");
       if (currentVal) sel.value = currentVal;
     } catch {
-      /* ignore when hub is standalone relay without cinema API */
+      /* ignore when hub is standalone relay without cinema API or timed out */
     }
   }
 
@@ -193,7 +212,8 @@
     const isStart = $("sel-schedule").value === "START_TIME";
     $("wrap-start-time").classList.toggle("hidden", !isStart);
     $("wrap-delay").classList.toggle("hidden", isStart);
-    $("time-presets-row").classList.toggle("hidden", !isStart);
+    const btns = $("time-presets-btns");
+    if (btns) btns.classList.toggle("hidden", !isStart);
   }
 
   function syncSeatInputState() {
@@ -415,14 +435,19 @@
           "ok",
           `Nhận lệnh bắn [${msg.fire_id}] (${msg.trigger_method}, ghế: ${(msg.seat_labels || []).join(", ") || "đang chọn"}, delay: ${Math.round(msg.delay_ms || 0)}ms)`
         );
-        ensureRun(msg.fire_id, {
-          fireId: msg.fire_id,
-          mode: "LAN",
-          seatLabels: msg.seat_labels || [],
-          triggerMethod: msg.trigger_method || "DOM_CLICK",
-          delayMs: msg.delay_ms || 2500,
-          startedAt: msg.target_wall_time || new Date().toLocaleTimeString("vi-VN"),
-        });
+        const isInitiatedHere = state.lastInitiatedFireId === msg.fire_id;
+        ensureRun(
+          msg.fire_id,
+          {
+            fireId: msg.fire_id,
+            mode: "LAN",
+            seatLabels: msg.seat_labels || [],
+            triggerMethod: msg.trigger_method || "DOM_CLICK",
+            delayMs: msg.delay_ms || 2500,
+            startedAt: msg.target_wall_time || new Date().toLocaleTimeString("vi-VN"),
+          },
+          { autoSelect: isInitiatedHere }
+        );
         const labelPrefix = msg.target_wall_time ? `Lúc ${msg.target_wall_time} | ` : "";
         startVisualCountdown(
           msg.delay_ms || 2500,
@@ -483,8 +508,12 @@
 
   // ==================== RUNS & TELEMETRY ====================
 
-  function ensureRun(fireId, meta) {
+  function ensureRun(fireId, meta, opts = {}) {
+    const forceSelect = Boolean(opts.autoSelect);
+    const prevNewestRunId = state.runOrder[0] || null;
+    let created = false;
     if (!state.runs.has(fireId)) {
+      created = true;
       state.runs.set(fireId, {
         meta: meta || {
           fireId,
@@ -499,21 +528,33 @@
       if (state.runOrder.length > 20) {
         const old = state.runOrder.pop();
         state.runs.delete(old);
+        if (state.activeRunId === old) {
+          state.activeRunId = state.runOrder[0] || null;
+        }
       }
     }
-    state.activeRunId = fireId;
+    const newestRunId = state.runOrder[0] || null;
+    if (
+      forceSelect ||
+      state.activeRunId === null ||
+      (created && state.activeRunId === prevNewestRunId && fireId === newestRunId)
+    ) {
+      state.activeRunId = fireId;
+    }
     return state.runs.get(fireId);
   }
 
   function upsertReport(rep) {
     if (!rep || !rep.fire_id) return;
-    const run = ensureRun(rep.fire_id);
+    const run = ensureRun(rep.fire_id, null, { autoSelect: false });
     const key = rep.client_id || `tab-${rep.tab_id ?? rep.node_id}`;
     run.reportsByKey[key] = {
       ...(run.reportsByKey[key] || {}),
       ...rep,
     };
-    renderReports();
+    if (state.activeRunId === rep.fire_id) {
+      renderReports();
+    }
     renderHistory();
   }
 
@@ -586,10 +627,24 @@
   }
 
   async function pickFirstAvailableSeat() {
-    let httpBase = httpBaseFromWs(state.hubUrl);
+    let httpBase = "";
+    let isNodeOrigin = false;
+    if (state.mode === "LOCAL_TABS" && state.localTabs.length > 0) {
+      try {
+        httpBase = new URL(state.localTabs[0].url).origin;
+        isNodeOrigin = true;
+      } catch {
+        httpBase = "";
+      }
+    }
+    if (!httpBase) {
+      httpBase = httpBaseFromWs(state.hubUrl);
+      isNodeOrigin = false;
+    }
     if (!httpBase && state.localTabs.length > 0) {
       try {
         httpBase = new URL(state.localTabs[0].url).origin;
+        isNodeOrigin = true;
       } catch {
         httpBase = "";
       }
@@ -602,7 +657,12 @@
     try {
       let stId = Number($("in-showtime").value) || null;
       if (!stId) {
-        const rSt = await fetch(`${httpBase}/api/showtimes`);
+        const rSt = await fetchWithTimeout(`${httpBase}/api/showtimes`, {}, 4000);
+        if (rSt.status === 403) {
+          $("time-err").textContent = MONITOR_LOCALHOST_403_MSG;
+          ctrlLog("warn", MONITOR_LOCALHOST_403_MSG);
+          return;
+        }
         if (rSt.ok) {
           const list = await rSt.json();
           if (Array.isArray(list) && list.length > 0) stId = list[0].id;
@@ -613,13 +673,18 @@
         ctrlLog("err", `Không lấy được /api/showtimes từ ${httpBase}`);
         return;
       }
-      let r = await fetch(`${httpBase}/api/showtimes/${stId}/live-seats`);
-      if (!r.ok) {
-        r = await fetch(`${httpBase}/api/showtimes/${stId}/seats`);
+      const seatEndpoint = isNodeOrigin
+        ? `${httpBase}/api/showtimes/${stId}/seats`
+        : `${httpBase}/api/showtimes/${stId}/live-seats`;
+      const r = await fetchWithTimeout(seatEndpoint, {}, 4000);
+      if (r.status === 403) {
+        $("time-err").textContent = MONITOR_LOCALHOST_403_MSG;
+        ctrlLog("warn", MONITOR_LOCALHOST_403_MSG);
+        return;
       }
       if (!r.ok) {
         $("time-err").textContent = `Lỗi lấy danh sách ghế (HTTP ${r.status})`;
-        ctrlLog("err", `Lỗi lấy ghế từ ${httpBase} (HTTP ${r.status})`);
+        ctrlLog("err", `Lỗi lấy ghế từ ${seatEndpoint} (HTTP ${r.status})`);
         return;
       }
       const payload = await r.json();
@@ -750,6 +815,7 @@
         renderHeader();
         return;
       }
+      state.lastInitiatedFireId = fireId;
       const ok = sendWs({
         type: "schedule_fire",
         fire_id: fireId,
@@ -780,14 +846,18 @@
         ctrlLog("warn", "Bắn Multi-Tab thất bại: 0 tab Booking được tìm thấy");
         return;
       }
-      ensureRun(fireId, {
+      ensureRun(
         fireId,
-        mode: "LOCAL_TABS",
-        seatLabels: cfg.seatLabels,
-        triggerMethod: cfg.triggerMethod,
-        delayMs: effectiveDelayMs,
-        startedAt: targetWallTime || new Date().toLocaleTimeString("vi-VN"),
-      });
+        {
+          fireId,
+          mode: "LOCAL_TABS",
+          seatLabels: cfg.seatLabels,
+          triggerMethod: cfg.triggerMethod,
+          delayMs: effectiveDelayMs,
+          startedAt: targetWallTime || new Date().toLocaleTimeString("vi-VN"),
+        },
+        { autoSelect: true }
+      );
       const resp = await chrome.runtime.sendMessage({
         type: "LOCAL_MULTI_TAB_FIRE",
         fireId,
@@ -884,14 +954,27 @@
         r.outcome ?? "",
       ].join(",");
     });
-    navigator.clipboard.writeText([header, ...rows].join("\n")).then(() => {
-      const btn = $("btn-copy-csv");
-      const prev = btn.innerHTML;
-      btn.textContent = "Đã copy";
-      setTimeout(() => {
-        btn.innerHTML = prev;
-      }, 1400);
-    });
+    const lbl = $("btn-copy-csv-label");
+    navigator.clipboard
+      .writeText([header, ...rows].join("\n"))
+      .then(() => {
+        if (lbl) lbl.textContent = "Đã copy";
+        if (copyCsvResetTimer) clearTimeout(copyCsvResetTimer);
+        copyCsvResetTimer = setTimeout(() => {
+          copyCsvResetTimer = null;
+          if (lbl) lbl.textContent = "CSV";
+        }, 1400);
+        ctrlLog("ok", `Đã copy CSV (${list.length} dòng)`);
+      })
+      .catch((err) => {
+        ctrlLog("err", `Không thể copy CSV: ${String(err)}`);
+        if (lbl) lbl.textContent = "Lỗi copy";
+        if (copyCsvResetTimer) clearTimeout(copyCsvResetTimer);
+        copyCsvResetTimer = setTimeout(() => {
+          copyCsvResetTimer = null;
+          if (lbl) lbl.textContent = "CSV";
+        }, 1800);
+      });
   }
 
   function downloadJson() {

@@ -70,14 +70,52 @@ function isInjectableUrl(url) {
   return typeof url === "string" && /^https?:\/\//i.test(url);
 }
 
-async function sendMessageWithAutoInject(tabId, url, message) {
+function isLocalOrLanUrl(url) {
+  if (!isInjectableUrl(url)) return false;
+  try {
+    const h = new URL(url).hostname.toLowerCase().replace(/^\[|\]$/g, "");
+    if (!h) return false;
+    if (h === "localhost" || h === "::1" || h === "0.0.0.0" || h.endsWith(".local")) {
+      return true;
+    }
+    const m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+    if (!m) return false;
+    const a = Number(m[1]);
+    const b = Number(m[2]);
+    const c = Number(m[3]);
+    const d = Number(m[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return false;
+    return (
+      a === 127 ||
+      a === 10 ||
+      (a === 192 && b === 168) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 169 && b === 254)
+    );
+  } catch {
+    return false;
+  }
+}
+
+async function sendMessageWithAutoInject(tabId, url, message, allowManualInject = false) {
   try {
     return await chrome.tabs.sendMessage(tabId, message);
   } catch (firstErr) {
     if (!isInjectableUrl(url) || !chrome.scripting) {
       throw firstErr;
     }
+    if (!allowManualInject && !isLocalOrLanUrl(url)) {
+      throw firstErr;
+    }
     bgLog(`Auto-injecting content script into tab #${tabId} (${url})`);
+    if (allowManualInject) {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: () => {
+          window.__RA_SYNC_MANUAL_INJECT__ = true;
+        },
+      });
+    }
     await chrome.scripting.executeScript({
       target: { tabId },
       files: ["precision-timer.js", "content.js"],
@@ -94,11 +132,12 @@ async function discoverLocalTabs() {
     tabs.map(async (tab) => {
       if (!tab.id || !isInjectableUrl(tab.url)) return null;
       const looksLikeCinema =
-        /Distributed Cinema|Booking Client|Monitor/i.test(tab.title || "") ||
-        /:808\d|:809[0-5]/i.test(tab.url || "");
+        isLocalOrLanUrl(tab.url) &&
+        (/Distributed Cinema|Booking Client|Monitor/i.test(tab.title || "") ||
+          /:808\d|:809[0-5]/i.test(tab.url || ""));
       try {
         const info = looksLikeCinema
-          ? await sendMessageWithAutoInject(tab.id, tab.url, { type: "GET_TAB_INFO" })
+          ? await sendMessageWithAutoInject(tab.id, tab.url, { type: "GET_TAB_INFO" }, false)
           : await chrome.tabs.sendMessage(tab.id, { type: "GET_TAB_INFO" });
         if (!info || !info.ok) return null;
         return {
@@ -181,7 +220,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     (async () => {
       try {
         const tab = await chrome.tabs.get(msg.tabId);
-        const resp = await sendMessageWithAutoInject(tab.id, tab.url, msg.payload);
+        const allowManualInject = Boolean(
+          msg.payload &&
+            ["TOGGLE_HUD", "START_PICKER", "ACTIVATE_ON_PAGE"].includes(msg.payload.type)
+        );
+        const resp = await sendMessageWithAutoInject(
+          tab.id,
+          tab.url,
+          msg.payload,
+          allowManualInject
+        );
         sendResponse({ ok: true, data: resp });
       } catch (e) {
         bgLog("ENSURE_TAB_MESSAGE failed:", e);

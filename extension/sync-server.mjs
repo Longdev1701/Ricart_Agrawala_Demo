@@ -17,6 +17,7 @@ import os from "node:os";
 const PORT = Number(process.env.PORT || 8095);
 const HOST = process.env.HOST || "0.0.0.0";
 const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const MAX_WS_PAYLOAD_BYTES = 256 * 1024; // 256 KB max frame / reassembled message cap
 
 const START_NS = process.hrtime.bigint();
 function nowMonoUs() {
@@ -25,6 +26,24 @@ function nowMonoUs() {
 
 const clients = new Set();
 const peersMap = new Map();
+const activeFireTimers = new Map();
+
+function clearFireTimers(fireId) {
+  if (fireId) {
+    const entry = activeFireTimers.get(fireId);
+    if (entry) {
+      if (entry.prepTimer) clearTimeout(entry.prepTimer);
+      if (entry.wakeTimer) clearTimeout(entry.wakeTimer);
+      activeFireTimers.delete(fireId);
+    }
+    return;
+  }
+  for (const [fid, entry] of activeFireTimers.entries()) {
+    if (entry.prepTimer) clearTimeout(entry.prepTimer);
+    if (entry.wakeTimer) clearTimeout(entry.wakeTimer);
+    activeFireTimers.delete(fid);
+  }
+}
 
 function sortedPeers() {
   return Array.from(peersMap.values()).sort((a, b) => {
@@ -186,8 +205,13 @@ function handleMessage(client, rawText) {
       seat_mode: val.seat_mode || "SPECIFIED",
     });
 
+    clearFireTimers(fireId);
+    const timerEntry = { prepTimer: null, wakeTimer: null };
+
     if (delayMs > 2000) {
-      setTimeout(() => {
+      timerEntry.prepTimer = setTimeout(() => {
+        timerEntry.prepTimer = null;
+        if (!timerEntry.wakeTimer) activeFireTimers.delete(fireId);
         broadcast({
           type: "prepare",
           fire_id: fireId,
@@ -198,7 +222,9 @@ function handleMessage(client, rawText) {
 
     if (delayMs > 150) {
       const wakeWait = Math.max(10, Math.floor(delayMs - 65));
-      setTimeout(() => {
+      timerEntry.wakeTimer = setTimeout(() => {
+        timerEntry.wakeTimer = null;
+        if (!timerEntry.prepTimer) activeFireTimers.delete(fireId);
         const nowU = nowMonoUs();
         broadcast({
           type: "wake",
@@ -208,10 +234,15 @@ function handleMessage(client, rawText) {
         });
       }, wakeWait);
     }
+
+    if (timerEntry.prepTimer || timerEntry.wakeTimer) {
+      activeFireTimers.set(fireId, timerEntry);
+    }
     return;
   }
 
   if (kind === "cancel_fire") {
+    clearFireTimers(val.fire_id ?? null);
     broadcast({
       type: "cancel_fire",
       fire_id: val.fire_id ?? null,
@@ -294,7 +325,14 @@ server.on("upgrade", (req, socket) => {
       `Sec-WebSocket-Accept: ${accept}\r\n\r\n`
   );
 
-  const client = { socket, clientId: null, buffer: Buffer.alloc(0) };
+  const client = {
+    socket,
+    clientId: null,
+    buffer: Buffer.alloc(0),
+    fragOpcode: null,
+    fragChunks: [],
+    fragTotalLen: 0,
+  };
   clients.add(client);
 
   const initUs = nowMonoUs();
@@ -310,6 +348,10 @@ server.on("upgrade", (req, socket) => {
   function cleanup() {
     if (!clients.has(client)) return;
     clients.delete(client);
+    client.buffer = Buffer.alloc(0);
+    client.fragOpcode = null;
+    client.fragChunks = [];
+    client.fragTotalLen = 0;
     if (client.clientId && peersMap.has(client.clientId)) {
       peersMap.delete(client.clientId);
       broadcast({
@@ -320,11 +362,30 @@ server.on("upgrade", (req, socket) => {
     }
   }
 
+  function closeWithCode(code) {
+    if (!socket.destroyed && socket.writable) {
+      try {
+        const body = Buffer.alloc(2);
+        body.writeUInt16BE(code, 0);
+        socket.write(encodeWsFrame(0x8, body));
+      } catch (_) {
+        /* ignore */
+      }
+      socket.end();
+    }
+    cleanup();
+  }
+
   socket.on("data", (chunk) => {
+    if (client.buffer.length + chunk.length > MAX_WS_PAYLOAD_BYTES + 14) {
+      closeWithCode(1009);
+      return;
+    }
     client.buffer = Buffer.concat([client.buffer, chunk]);
     while (client.buffer.length >= 2) {
       const b0 = client.buffer[0];
       const b1 = client.buffer[1];
+      const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
       let payloadLen = b1 & 0x7f;
@@ -336,8 +397,24 @@ server.on("upgrade", (req, socket) => {
         offset = 4;
       } else if (payloadLen === 127) {
         if (client.buffer.length < 10) return;
-        payloadLen = Number(client.buffer.readBigUInt64BE(2));
+        const bigLen = client.buffer.readBigUInt64BE(2);
+        if (bigLen > BigInt(MAX_WS_PAYLOAD_BYTES)) {
+          closeWithCode(1009);
+          return;
+        }
+        payloadLen = Number(bigLen);
         offset = 10;
+      }
+
+      if (payloadLen > MAX_WS_PAYLOAD_BYTES) {
+        closeWithCode(1009);
+        return;
+      }
+
+      // RFC 6455: control frames (opcode >= 0x8) MUST NOT be fragmented and MUST have length <= 125
+      if (opcode >= 0x8 && (!fin || payloadLen > 125)) {
+        closeWithCode(1002);
+        return;
       }
 
       const maskBytes = masked ? 4 : 0;
@@ -359,19 +436,78 @@ server.on("upgrade", (req, socket) => {
         }
       }
 
+      // Control frames may be interleaved inside fragmented data frames
       if (opcode === 0x8) {
-        socket.write(encodeWsFrame(0x8, Buffer.alloc(0)));
-        socket.end();
+        if (!socket.destroyed && socket.writable) {
+          try {
+            socket.write(encodeWsFrame(0x8, Buffer.alloc(0)));
+          } catch (_) {
+            /* ignore */
+          }
+          socket.end();
+        }
         cleanup();
         return;
       }
       if (opcode === 0x9) {
-        socket.write(encodeWsFrame(0xa, payload));
+        if (!socket.destroyed && socket.writable) {
+          try {
+            socket.write(encodeWsFrame(0xa, payload));
+          } catch (_) {
+            /* ignore */
+          }
+        }
         continue;
       }
-      if (opcode === 0x1) {
-        handleMessage(client, payload.toString("utf8"));
+      if (opcode === 0xa) {
+        continue;
       }
+
+      // Data frames (text 0x1, binary 0x2) and continuation (0x0)
+      if (opcode === 0x1 || opcode === 0x2) {
+        if (client.fragOpcode !== null) {
+          closeWithCode(1002);
+          return;
+        }
+        if (fin) {
+          if (opcode === 0x1) {
+            handleMessage(client, payload.toString("utf8"));
+          }
+        } else {
+          client.fragOpcode = opcode;
+          client.fragChunks = [payload];
+          client.fragTotalLen = payload.length;
+        }
+        continue;
+      }
+
+      if (opcode === 0x0) {
+        if (client.fragOpcode === null) {
+          closeWithCode(1002);
+          return;
+        }
+        client.fragTotalLen += payload.length;
+        if (client.fragTotalLen > MAX_WS_PAYLOAD_BYTES) {
+          closeWithCode(1009);
+          return;
+        }
+        client.fragChunks.push(payload);
+        if (fin) {
+          const fullPayload = Buffer.concat(client.fragChunks, client.fragTotalLen);
+          const msgOpcode = client.fragOpcode;
+          client.fragOpcode = null;
+          client.fragChunks = [];
+          client.fragTotalLen = 0;
+          if (msgOpcode === 0x1) {
+            handleMessage(client, fullPayload.toString("utf8"));
+          }
+        }
+        continue;
+      }
+
+      // Unsupported opcode
+      closeWithCode(1002);
+      return;
     }
   });
 

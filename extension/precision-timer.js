@@ -123,17 +123,18 @@
       }
 
       if (stepMs <= 0.018) {
-        // Native high-res clock (<= 18 µs): direct tight spin on performance.now()
+        // Native high-res clock (<= 18 us): direct tight spin on performance.now()
         let cur = performance.now();
         while (cur < targetPerfMs) {
           cur = performance.now();
         }
-        const firedPerfMs = cur;
+        const postSpinPerfMs = cur;
         resolvePromise({
-          firedPerfMs,
-          estimatedPerfMs: firedPerfMs,
+          actualPerfMs: postSpinPerfMs,
+          firedPerfMs: postSpinPerfMs,
+          estimatedSubTickMs: null,
           targetPerfMs,
-          spinErrorMs: firedPerfMs - targetPerfMs,
+          spinErrorMs: postSpinPerfMs - targetPerfMs,
           clockStepMs: stepMs,
           usedSubTick: false,
           subTickTargetMs: 0,
@@ -181,16 +182,16 @@
         }
       }
 
-      const firedPerfMs = performance.now();
-      const estimatedPerfMs = usedSubTick
-        ? tickEdge + subTickActualMs
-        : firedPerfMs;
-      // Reference `sink` so V8 cannot optimize away the sub-tick loop
-      const spinErrorMs = estimatedPerfMs - targetPerfMs + (sink === -999999 ? 1 : 0);
+      const postSpinPerfMs = performance.now();
+      // Reference `sink` so V8 cannot optimize away the sub-tick spin loop
+      const actualPerfMs = postSpinPerfMs + (sink === -999999 ? 1 : 0);
+      const spinErrorMs = actualPerfMs - targetPerfMs;
+      const estimatedSubTickMs = usedSubTick ? tickEdge + subTickActualMs : null;
 
       resolvePromise({
-        firedPerfMs,
-        estimatedPerfMs,
+        actualPerfMs,
+        firedPerfMs: actualPerfMs,
+        estimatedSubTickMs,
         targetPerfMs,
         spinErrorMs,
         clockStepMs: stepMs,

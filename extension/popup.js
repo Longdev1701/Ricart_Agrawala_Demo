@@ -137,7 +137,9 @@
   async function loadSettings() {
     const resp = await chrome.runtime.sendMessage({ type: "GET_SETTINGS" });
     if (resp && resp.ok && resp.settings) {
-      if (Array.isArray(resp.settings.seatLabels) && resp.settings.seatLabels.length) {
+      if (resp.settings.seatMode === "CURRENT") {
+        quickSeat.value = "";
+      } else if (Array.isArray(resp.settings.seatLabels) && resp.settings.seatLabels.length) {
         quickSeat.value = resp.settings.seatLabels.join(", ");
       }
     }
@@ -190,17 +192,22 @@
       quickMsg.textContent = "Tối đa 60 phút";
       return;
     }
+    const seatMode = seats.length > 0 ? "SPECIFIED" : "CURRENT";
+    const settingsPatch =
+      seatMode === "SPECIFIED"
+        ? { seatLabels: seats, seatMode }
+        : { seatMode };
     await chrome.runtime.sendMessage({
       type: "SAVE_SETTINGS",
-      patch: { seatLabels: seats.length ? seats : ["A05"] },
+      patch: settingsPatch,
     });
     const resp = await chrome.runtime.sendMessage({
       type: "LOCAL_MULTI_TAB_FIRE",
       fireAtEpochMs: targetTs,
       delayMs: diffMs,
       targetWallTime: quickTime.value,
-      seatLabels: seats.length ? seats : ["A05"],
-      seatMode: seats.length ? "SPECIFIED" : "CURRENT",
+      seatLabels: seatMode === "SPECIFIED" ? seats : [],
+      seatMode,
       triggerMethod: "DOM_CLICK",
       perNodeOffsetMs: { "1": 0, "2": 0, "3": 0, "4": 0 },
     });
