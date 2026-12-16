@@ -11,7 +11,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 /// Asynchronous non-blocking telemetry sender.
-/// NEVER blocks Ricart–Agrawala or awaits under EngineState lock.
+/// NEVER blocks Ricart-Agrawala or awaits under EngineState lock.
 #[derive(Clone)]
 pub struct TelemetrySender {
     node_id: Arc<AtomicU32>,
@@ -53,8 +53,10 @@ impl TelemetrySender {
                         Err(_) => break,
                     }
                 }
+                let orig_events_len = batch.len() as u64;
 
-                // If previous sends dropped events due to backpressure, append TelemetryDropped marker (#64).
+                // If previous sends dropped events due to backpressure or HTTP failure,
+                // append a TelemetryDropped marker so Monitor never returns a false PASS.
                 let dropped_now = dropped_bg.swap(0, Ordering::Relaxed);
                 if dropped_now > 0 {
                     let ref_ev = &batch[0];
@@ -78,24 +80,44 @@ impl TelemetrySender {
                 }
 
                 let url = read_or_recover(&ep_bg).clone();
-                let res = http
-                    .post(&url)
-                    .header(INTERNAL_TOKEN_HEADER, &internal_token)
-                    .json(&batch)
-                    .timeout(Duration::from_millis(1500))
-                    .send()
-                    .await;
-                match res {
-                    Ok(resp) if !resp.status().is_success() => {
-                        warn!(
-                            "telemetry_http_error (non-fatal): status={}",
-                            resp.status().as_u16()
-                        );
+                let mut delivered = false;
+                for attempt in 0u8..2 {
+                    let res = http
+                        .post(&url)
+                        .header(INTERNAL_TOKEN_HEADER, &internal_token)
+                        .json(&batch)
+                        .timeout(Duration::from_millis(1500))
+                        .send()
+                        .await;
+                    match res {
+                        Ok(resp) if resp.status().is_success() => {
+                            delivered = true;
+                            break;
+                        }
+                        Ok(resp) => {
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                            } else {
+                                warn!(
+                                    "telemetry_http_error (non-fatal, after retry): status={}",
+                                    resp.status().as_u16()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            if attempt == 0 {
+                                tokio::time::sleep(Duration::from_millis(150)).await;
+                            } else {
+                                debug!("telemetry_send_failed (non-fatal, after retry): {}", e);
+                            }
+                        }
                     }
-                    Err(e) => {
-                        debug!("telemetry_send_failed (non-fatal): {}", e);
-                    }
-                    Ok(_) => {}
+                }
+                if !delivered {
+                    dropped_bg.fetch_add(
+                        orig_events_len.saturating_add(dropped_now),
+                        Ordering::Relaxed,
+                    );
                 }
             }
         });
