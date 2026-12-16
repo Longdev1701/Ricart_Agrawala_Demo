@@ -5,6 +5,7 @@
 !*.env.example
 configs/generated/
 configs/*.local.toml
+configs/cluster-ips.json
 
 # Rust / Cargo build outputs
 target/
@@ -22,6 +23,11 @@ logs/
 spool/
 exports/*.csv
 exports/*.jsonl
+
+# Local academic reports & draft documents (kept on disk, excluded from Git)
+*.docx
+*.pdf
+template.md
 
 # OS & Editor junk
 .DS_Store
